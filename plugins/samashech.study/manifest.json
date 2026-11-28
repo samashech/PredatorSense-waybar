@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "samashech.study",
+  "name": "Study Buddy",
+  "version": "1.0.0",
+  "author": "samashech",
+  "description": "Local AI study tracker: auto-detects subjects and topics across YouTube, PDFs, notes, articles and AI chats while tracking distractions",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Study Buddy",
+    "description": "Local study progress, topics and distraction stats",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

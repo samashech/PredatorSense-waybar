@@ -13,6 +13,7 @@ The repo is a set of Omarchy shell plugins, one folder each under `plugins/`:
 | Tasks | `samashech.tasks` | nothing; `nvidia-utils` for NVIDIA stats |
 | Cleaner | `samashech.cleaner` | `pacman-contrib` for old package versions (Part E) |
 | Bar Pet | `samashech.pet` | nothing |
+| Study Buddy | `samashech.study` | `grim`, `tesseract`, `wl-clipboard`, `libnotify`, optional `ollama` (`gemma3:4b`) (Part E) |
 
 Throughout, `REPO` is the directory holding this file and `PLUGINS` is `~/.config/omarchy/plugins`.
 
@@ -38,9 +39,9 @@ pgrep -x waybar >/dev/null && echo "waybar running"
 id -nG
 ```
 
-- Stop if the vendor isn't Acer, unless the user only wants Now Bar, Tasks, Cleaner, Bar Pet or key sounds. Those work on any laptop.
+- Stop if the vendor isn't Acer, unless the user only wants Now Bar, Tasks, Cleaner, Bar Pet, Study Buddy or key sounds. Those work on any laptop.
 - Without `omarchy-shell`, only the fan module works (as a Waybar module or CLI, steps B5–B6). Tell the user and skip Parts C–E.
-- Ask the user which components they want. The default is all of them. The names for `install.sh` are `fans keyboard nowbar tasks cleaner pet`.
+- Ask the user which components they want. The default is all of them. The names for `install.sh` are `fans keyboard nowbar tasks cleaner pet study`.
 
 ## Part B: Fans
 
@@ -199,6 +200,11 @@ If `login` fails with `INVALID_CLIENT: Invalid redirect URI`, the redirect URI i
   ```
 
 - **Bar Pet:** nothing to set up. Its memory is in `~/.local/state/omarchy-pet/state.json`. The Cleaner feeds it automatically. Rename it with `omarchy-shell samashech.pet rename <name>`.
+- **Study Buddy:** runs 100% locally with manual start/stop. Needs `grim`, `tesseract` (`tesseract-data-eng`), `wl-clipboard`, `libnotify`, and optionally `ollama` with a local model such as `gemma3:4b` (runs CPU-only by default so the NVIDIA GPU stays asleep; no sudo needed). State lives in `~/.local/state/omarchy-study/`. Check local tools:
+
+  ```bash
+  /usr/bin/python3 -I "$REPO/plugins/samashech.study/studyctl" probe
+  ```
 
 ## Part F: install the plugins
 
@@ -214,7 +220,7 @@ The script copies each plugin to `PLUGINS/<id>` and validates it. If an older co
 | Keyboard Sync, Fans | just below/right of the clock (`centerEnd`) |
 | Now Bar | just above/left of the clock (`centerBegin`) |
 | Bar Pet | after the workspaces (`left`) |
-| Cleaner, Tasks | end of the bar (`right`) |
+| Cleaner, Tasks, Study Buddy | end of the bar (`right`) |
 
 To move one, use `omarchy bar move <id> --section <section> [--index N | --after <id>]`. Don't put widgets in `center`, because that pushes the clock off center. If a widget doesn't appear, run `omarchy restart shell` and check `journalctl --user -b | grep -i samashech`.
 
@@ -231,7 +237,7 @@ Remind them to log out and back in if you changed group membership.
 
 1. Hand the fans back to the firmware: `bash "$FANCTL" auto`.
 2. Remove plugins: `omarchy plugin remove <id>` for each (ids in the table at the top).
-3. Optional cleanup: `rm -rf ~/.local/state/omarchy-audio-sync ~/.local/state/omarchy-nowbar ~/.local/state/omarchy-pet ~/.cache/omarchy-nowbar ~/.local/bin/predator-fanctl ~/.local/bin/predator-fans-waybar`.
+3. Optional cleanup: `rm -rf ~/.local/state/omarchy-audio-sync ~/.local/state/omarchy-nowbar ~/.local/state/omarchy-pet ~/.local/state/omarchy-study ~/.cache/omarchy-nowbar ~/.local/bin/predator-fanctl ~/.local/bin/predator-fans-waybar`.
 4. Permissions and drivers, only if this guide added them, and after asking: `sudo rm -f /etc/udev/rules.d/99-predator-fans.rules /etc/modprobe.d/acer-wmi-predator.conf && sudo udevadm control --reload-rules`. Remove `facer` or Linuwu-Sense with their own uninstallers.
 
 ## For the repo owner: editing

@@ -69,6 +69,14 @@ cd PredatorSense-waybar
 
 *How it's made:* drawn entirely in QML (Canvas plus animations), reading MPRIS, UPower, the CPU temperature sensor and Wayland idle state.
 
+### Study Buddy
+- Manual start/stop study sessions from the bar (right-click to toggle, middle-click to pause) with a minimal, readable stats card and 7-day focus strip
+- Auto-detects subjects and merges specific topics across YouTube, PDFs, local/web notes, articles, and AI chats (ChatGPT, Claude, Gemini)
+- Tracks real distractions (comedy, movie clips) with an optional gentle nudge, while excluding study videos and CS/AI/tech channels (Fireship, bigboxswe, etc.)
+- 1-click re-tagging that learns local rules, Wayland idle exclusion, and 1-click Markdown daily summary copy
+
+*How it's made:* a local Python daemon (`studyctl`) combines Hyprland's active window and browser MPRIS metadata with ephemeral in-memory `grim` + `tesseract` OCR and local Ollama inference (`gemma3:4b`, CPU-only by default so the NVIDIA GPU stays asleep), falling back to local heuristics and storing everything in SQLite.
+
 ## Working on it
 
 Omarchy runs plugins from `~/.config/omarchy/plugins/` and doesn't allow symlinks there, so edit and test the live copies, then copy them back into the repo:

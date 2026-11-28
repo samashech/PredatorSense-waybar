@@ -1,0 +1,2708 @@
+#!/usr/bin/python3
+"""studyctl: Local AI study & distraction tracker for Omarchy's Study Buddy bar plugin.
+
+Tracks study progress across any medium (YouTube, PDFs, local/web notes,
+articles, AI chats like ChatGPT/Claude/Gemini) using 100% local tools:
+  - Hyprland window metadata (`hyprctl activewindow -j`)
+  - Ephemeral in-memory capture (`grim -g ... -`, never written to disk)
+  - Local CPU OCR (`tesseract stdin stdout`)
+  - Local Ollama inference (auto-detecting e.g. `gemma3:4b`, CPU-only by
+    default to keep the NVIDIA GPU asleep, with vision fallback & heuristics)
+  - SQLite persistence in $XDG_STATE_HOME/omarchy-study/study.db
+
+Commands:
+  studyctl run
+  studyctl status [YYYY-MM-DD]
+  studyctl probe
+  studyctl config
+  studyctl set KEY VALUE
+  studyctl classify-once [--no-capture]
+  studyctl retag SEGMENT_ID BUCKET SUBJECT TOPIC [REMEMBER_TYPE REMEMBER_PATTERN]
+  studyctl retag-live BUCKET SUBJECT TOPIC APP_CLASS TITLE CHANNEL [REMEMBER_TYPE REMEMBER_PATTERN]
+  studyctl delete-rule RULE_ID
+  studyctl export [YYYY-MM-DD] [--copy]
+"""
+import base64
+import fcntl
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
+
+def get_state_dir():
+    override = os.environ.get("OMARCHY_STUDY_STATE_DIR", "").strip()
+    if override:
+        return os.path.abspath(override)
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(base, "omarchy-study")
+
+
+STATE_DIR = get_state_dir()
+CONFIG_PATH = os.path.join(STATE_DIR, "config.json")
+DB_PATH = os.path.join(STATE_DIR, "study.db")
+LOCK_PATH = os.path.join(STATE_DIR, "daemon.lock")
+SUMMARIES_DIR = os.path.join(STATE_DIR, "summaries")
+
+BUCKETS = ("study", "tech_learning", "distraction")
+ALL_BUCKETS = ("study", "tech_learning", "distraction", "idle")
+RECORDABLE_BUCKETS = ("study", "tech_learning", "distraction", "idle", "pending")
+SOURCE_TYPES = ("youtube", "ai_chat", "pdf", "notes", "code", "article", "other")
+RULE_TYPES = ("channel", "app_title", "title_contains")
+
+DEFAULTS = {
+    "daily_goal_min": 180,
+    "poll_seconds": 10,
+    "idle_seconds": 180,
+    "nudge_enabled": True,
+    "nudge_minutes": 5,
+    "count_tech_as_productive": True,
+    "cpu_only": True,
+    "vision_fallback": True,
+    "auto_start_ollama": True,
+    "model": "auto",
+    "ollama_url": "http://127.0.0.1:11434",
+}
+
+INT_BOUNDS = {
+    "daily_goal_min": (15, 720),
+    "poll_seconds": (5, 60),
+    "idle_seconds": (60, 900),
+    "nudge_minutes": (1, 60),
+}
+
+BOOL_KEYS = (
+    "nudge_enabled",
+    "count_tech_as_productive",
+    "cpu_only",
+    "vision_fallback",
+    "auto_start_ollama",
+)
+
+BROWSER_KEYWORDS = (
+    "brave",
+    "chrom",
+    "firefox",
+    "zen",
+    "vivaldi",
+    "edge",
+    "opera",
+    "librewolf",
+    "mozilla",
+    "floorp",
+    "waterfox",
+)
+
+BROWSER_SUFFIXES = (
+    " - Brave Origin",
+    " — Brave Origin",
+    " - Brave Nightly",
+    " - Brave Beta",
+    " - Helium",
+    " - Brave",
+    " - Google Chrome",
+    " - Chromium",
+    " - Mozilla Firefox",
+    " — Mozilla Firefox",
+    " - Zen Browser",
+    " — Zen Browser",
+    " - Vivaldi",
+    " - Microsoft Edge",
+    " - Opera",
+    " - LibreWolf",
+    " - Floorp",
+)
+
+ACADEMIC_CHANNELS = {
+    "3blue1brown",
+    "grant sanderson",
+    "abdul bari",
+    "neso academy",
+    "mit opencourseware",
+    "statquest",
+    "statquest with josh starmer",
+    "neetcode",
+    "striver",
+    "take u forward",
+    "takeuforward",
+    "gate smashers",
+    "khan academy",
+    "organic chemistry tutor",
+    "the organic chemistry tutor",
+    "professor leonard",
+    "cs50",
+    "harvard cs50",
+    "sentdex",
+    "andrej karpathy",
+    "nptel",
+    "jenny's lectures",
+    "kunal kushwaha",
+    "corey schafer",
+    "william fyset",
+    "errichto",
+    "back to back swe",
+    "michael penn",
+    "blackpenredpen",
+    "dr. trefor bazett",
+    "eigenchris",
+    "stanford online",
+    "cmu database group",
+    "freecodecamp",
+    "freecodecamp.org",
+    "dr.gajendra purohit",
+    "dr. gajendra purohit",
+    "gajendra purohit",
+    "education 4u",
+    "knowledge gate",
+    "last moment tuitions",
+    "tikle's academy",
+    "bhagwan singh vishwakarma",
+    "physics wallah",
+}
+
+TECH_CHANNELS = {
+    "fireship",
+    "beyond fireship",
+    "bigboxswe",
+    "computerphile",
+    "theprimeagen",
+    "theprimetime",
+    "low level",
+    "low level learning",
+    "core dumped",
+    "ben eater",
+    "sebastian lague",
+    "two minute papers",
+    "bytebytego",
+    "hussein nasser",
+    "liveoverflow",
+    "networkchuck",
+    "dreams of code",
+    "tsoding",
+    "tsoding daily",
+    "jon gjengset",
+    "no boilerplate",
+    "branch education",
+    "asianometry",
+    "welch labs",
+    "veritasium",
+    "yannic kilcher",
+    "ai explained",
+    "matt wolfe",
+    "matthew berman",
+    "wes roth",
+    "codeaesthetic",
+    "arjan codes",
+    "arjancodes",
+    "traversy media",
+    "web dev simplified",
+    "theo - t3.gg",
+    "t3.gg",
+    "the cherno",
+    "javidx9",
+    "onelonecoder",
+    "bisqwit",
+    "acegikmo",
+    "freya holmer",
+    "freya holmér",
+    "typecraft",
+    "vimjoyer",
+    "mental outlaw",
+    "chris titus tech",
+    "jeff geerling",
+    "dave's garage",
+    "stand-up maths",
+    "numberphile",
+    "crashcourse",
+    "ted-ed",
+    "kurzgesagt",
+    "sabine hossenfelder",
+    "pbs space time",
+    "minutephysics",
+    "smartereveryday",
+    "practical engineering",
+    "technology connections",
+    "distrotube",
+    "brodie robertson",
+    "george hotz",
+    "casey muratori",
+    "molecular matters",
+    "acerola",
+    "sasha yansky",
+}
+
+ALL_CS_TECH_CHANNELS = ACADEMIC_CHANNELS | TECH_CHANNELS
+
+ENTERTAINMENT_PLATFORMS = (
+    "netflix",
+    "prime video",
+    "disney+",
+    "hotstar",
+    "crunchyroll",
+    "hulu",
+    "twitch",
+    "tiktok",
+    "instagram",
+    "9gag",
+    "reddit - dive into anything",
+)
+
+ENTERTAINMENT_CHANNEL_TOKENS = (
+    "vevo",
+    "bbc radio 1",
+    "tiny desk",
+    "comedy central",
+    "t-series",
+    "sony music",
+    "zee music",
+    "yrf",
+    "mrbeast",
+    "netflix",
+    "prime video",
+)
+
+DISTRACTION_KEYWORDS = (
+    "comedy",
+    "stand up",
+    "standup",
+    "stand-up",
+    "funny",
+    "prank",
+    "movie clip",
+    "film scene",
+    "deleted scene",
+    "official trailer",
+    "teaser trailer",
+    "roast",
+    "meme",
+    "memes",
+    "try not to laugh",
+    "reaction video",
+    "reacts to",
+    "gameplay",
+    "playthrough",
+    "walkthrough",
+    "highlights",
+    "music video",
+    "official music video",
+    "official video",
+    "official audio",
+    "lyric video",
+    "live lounge",
+    "live from",
+    "fashion show",
+    "acoustic",
+    "remix",
+    "ft.",
+    "feat.",
+    "cover)",
+    "cover ",
+    "full song",
+    "jukebox",
+    "soundtrack",
+    "vlog",
+    "mukbang",
+    "unboxing",
+    "drama",
+    "gossip",
+    "podcast clip",
+    "shorts",
+    "episode",
+    "full movie",
+    "season ",
+)
+
+TECH_KEYWORDS = (
+    "fireship",
+    "bigboxswe",
+    "linux",
+    "kernel",
+    "docker",
+    "kubernetes",
+    "k8s",
+    "rust",
+    "golang",
+    "c++",
+    "python",
+    "javascript",
+    "typescript",
+    "react",
+    "next.js",
+    "llm",
+    "large language model",
+    "machine learning",
+    "deep learning",
+    "neural network",
+    "transformer",
+    "compiler",
+    "operating system",
+    "database",
+    "postgres",
+    "sqlite",
+    "redis",
+    "distributed system",
+    "system design",
+    "computer architecture",
+    "networking",
+    "tcp/ip",
+    "http/3",
+    "gpu",
+    "cuda",
+    "cpu",
+    "assembly",
+    "git ",
+    "neovim",
+    "vim",
+    "arch linux",
+    "hyprland",
+    "wayland",
+    "programming",
+    "software engineering",
+    "coding",
+    "developer",
+    "devops",
+    "api",
+    "ai ",
+    "artificial intelligence",
+    "claude",
+    "chatgpt",
+    "gemini",
+    "ollama",
+    "qml",
+    "qt ",
+)
+
+STUDY_KEYWORDS = (
+    "lecture",
+    "chapter",
+    "theorem",
+    "proof",
+    "operations research",
+    "operation research",
+    "linear programming",
+    "simplex method",
+    "two phase",
+    "big m method",
+    "transportation problem",
+    "north west corner",
+    "northwest corner",
+    "least cost method",
+    "vogel",
+    "assignment problem",
+    "hungarian method",
+    "lpp",
+    "solve lpp",
+    "optimization",
+    "calculus",
+    "linear algebra",
+    "eigenvalue",
+    "eigenvector",
+    "matrix",
+    "probability",
+    "statistics",
+    "bayes",
+    "physics",
+    "quantum",
+    "thermodynamics",
+    "electromagnetism",
+    "chemistry",
+    "organic chemistry",
+    "biology",
+    "genetics",
+    "economics",
+    "macroeconomics",
+    "microeconomics",
+    "algorithm",
+    "algorithms",
+    "data structure",
+    "dynamic programming",
+    "graph theory",
+    "automata",
+    "turing",
+    "virtual memory",
+    "paging",
+    "deadlock",
+    "scheduling",
+    "concurrency",
+    "cryptography",
+    "discrete math",
+    "differential equation",
+    "exam",
+    "midterm",
+    "final review",
+    "syllabus",
+    "textbook",
+    "homework",
+    "assignment",
+    "problem set",
+    "flashcard",
+    "anki",
+    "arxiv",
+    "research paper",
+    "leetcode",
+    "coursera",
+    "edx",
+    "mit ocw",
+    "ncert",
+    "gate ",
+    "part-1",
+    "part 1",
+    "part-2",
+    "part 2",
+    "part-3",
+    "part 3",
+    "tutorial",
+    "explained",
+    "numerical",
+    "solved",
+    "solution",
+    "derivation",
+    "formula",
+    "dr.",
+    "prof.",
+    "professor",
+    "how to solve",
+    "full course",
+    "one shot",
+    "revision",
+    "previous year",
+    "pyq",
+)
+
+SUBJECT_PATTERNS = (
+    ("Operations Research", ("operations research", "operation research", "linear programming", "simplex method", "two phase", "big m method", "transportation problem", "north west corner", "northwest corner", "least cost method", "vogel", "assignment problem", "hungarian method", "duality", "lpp", "solve lpp", "queuing theory", "pert ", "cpm ")),
+    ("Operating Systems", ("operating system", "virtual memory", "paging", "deadlock", "mutex", "semaphore", "process scheduling", "page fault", "kernel thread", "file system", "inode")),
+    ("Data Structures & Algorithms", ("algorithm", "data structure", "dynamic programming", "leetcode", "binary tree", "dijkstra", "shortest path", "heap", "trie", "graph traversal", "big o", "sorting")),
+    ("Machine Learning & AI", ("machine learning", "deep learning", "neural network", "transformer", "attention mechanism", "backpropagation", "gradient descent", "llm", "reinforcement learning", "pytorch", "tensorflow")),
+    ("Databases", ("database", "sql", "b-tree", "acid", "normalization", "transaction", "mvcc", "postgres", "indexing", "query optimizer", "relational algebra")),
+    ("Computer Networks", ("computer network", "tcp/ip", "osi model", "routing", "subnet", "bgp", "dns", "tls", "http", "socket", "congestion control", "packet")),
+    ("Computer Architecture", ("computer architecture", "pipelining", "cache coherence", "risc-v", "instruction set", "alu", "cpu design", "assembly", "branch prediction")),
+    ("System Design", ("system design", "distributed system", "load balancer", "sharding", "consistent hashing", "cap theorem", "raft", "paxos", "kafka", "microservice")),
+    ("Compilers & Languages", ("compiler", "lexer", "parser", "ast", "type system", "llvm", "bytecode", "garbage collection", "lambda calculus")),
+    ("Linear Algebra", ("linear algebra", "eigenvalue", "eigenvector", "svd", "matrix", "vector space", "determinant", "null space", "orthogonality")),
+    ("Calculus", ("calculus", "derivative", "integral", "taylor series", "differential equation", "multivariable", "gradient", "laplace", "fourier")),
+    ("Probability & Statistics", ("probability", "statistics", "bayes", "gaussian", "distribution", "hypothesis test", "regression", "markov", "variance")),
+    ("Discrete Mathematics", ("discrete math", "graph theory", "combinatorics", "automata", "turing machine", "boolean algebra", "recurrence", "induction")),
+    ("Physics", ("physics", "quantum", "thermodynamics", "electromagnetism", "mechanics", "relativity", "optics", "maxwell", "schrodinger")),
+    ("Chemistry", ("chemistry", "organic chemistry", "stoichiometry", "molecular", "thermochemistry", "reaction mechanism", "orbital")),
+    ("Biology", ("biology", "genetics", "cell ", "dna", "protein", "metabolism", "neuroscience", "evolution")),
+    ("Economics", ("economics", "macroeconomics", "microeconomics", "inflation", "gdp", "supply and demand", "game theory", "monetary")),
+)
+
+
+# ---------------------------------------------------------------- config & helpers
+def ensure_state_dir():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    os.makedirs(SUMMARIES_DIR, exist_ok=True)
+
+
+def validate_localhost_url(url):
+    if not isinstance(url, str):
+        return None
+    u = url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(u)
+    if parsed.scheme != "http":
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    port = parsed.port or 11434
+    if not (1 <= port <= 65535):
+        return None
+    host_fmt = f"[{host}]" if ":" in host else host
+    return f"http://{host_fmt}:{port}"
+
+
+def clean_config(raw):
+    out = dict(DEFAULTS)
+    if not isinstance(raw, dict):
+        return out
+    for key, (lo, hi) in INT_BOUNDS.items():
+        val = raw.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            out[key] = int(max(lo, min(hi, round(val))))
+    for key in BOOL_KEYS:
+        val = raw.get(key)
+        if isinstance(val, bool):
+            out[key] = val
+    model = raw.get("model")
+    if isinstance(model, str):
+        m = model.strip()[:64]
+        if m == "auto" or re.match(r"^[A-Za-z0-9._:/-]+$", m):
+            out["model"] = m
+    url = validate_localhost_url(raw.get("ollama_url"))
+    if url:
+        out["ollama_url"] = url
+    return out
+
+
+def load_config():
+    ensure_state_dir()
+    if not os.path.exists(CONFIG_PATH):
+        cfg = dict(DEFAULTS)
+        save_config(cfg)
+        return cfg
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+            return clean_config(json.load(fh))
+    except (OSError, ValueError, TypeError):
+        return dict(DEFAULTS)
+
+
+def save_config(cfg):
+    ensure_state_dir()
+    cleaned = clean_config(cfg)
+    fd, tmp_path = tempfile.mkstemp(prefix=".config-", suffix=".json", dir=STATE_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cleaned, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, CONFIG_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return cleaned
+
+
+def parse_bool_str(val):
+    low = str(val).strip().lower()
+    if low in ("true", "1", "yes", "on"):
+        return True
+    if low in ("false", "0", "no", "off"):
+        return False
+    return None
+
+
+def local_date_str(ts=None):
+    return time.strftime("%Y-%m-%d", time.localtime(ts if ts is not None else time.time()))
+
+
+def valid_date_str(s):
+    if not isinstance(s, str) or not re.match(r"^\d{4}-\d{2}-\d{2}$", s):
+        return False
+    try:
+        time.strptime(s, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
+def clamp_text(text, max_len):
+    s = re.sub(r"\s+", " ", str(text or "")).strip()
+    return s[:max_len].strip()
+
+
+# ---------------------------------------------------------------- sqlite
+def init_db():
+    ensure_state_dir()
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at INTEGER NOT NULL,
+            ended_at INTEGER,
+            date TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS segments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id INTEGER NOT NULL,
+            date TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            ended_at INTEGER NOT NULL,
+            duration_sec INTEGER NOT NULL,
+            bucket TEXT NOT NULL,
+            subject TEXT NOT NULL DEFAULT '',
+            topic TEXT NOT NULL DEFAULT '',
+            source_type TEXT NOT NULL DEFAULT 'other',
+            app_class TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            channel TEXT NOT NULL DEFAULT '',
+            classifier TEXT NOT NULL DEFAULT 'heuristic',
+            reason TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            match_type TEXT NOT NULL,
+            pattern TEXT NOT NULL,
+            bucket TEXT NOT NULL,
+            subject TEXT NOT NULL DEFAULT '',
+            topic TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            UNIQUE(match_type, pattern)
+        );
+
+        CREATE TABLE IF NOT EXISTS classification_cache (
+            cache_key TEXT PRIMARY KEY,
+            bucket TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            topic TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            classifier TEXT NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_segments_date ON segments(date);
+        CREATE INDEX IF NOT EXISTS idx_segments_session ON segments(session_id);
+        CREATE INDEX IF NOT EXISTS idx_segments_date_bucket_subject ON segments(date, bucket, subject);
+        """
+    )
+    conn.commit()
+    return conn
+
+
+def is_daemon_locked():
+    if not os.path.exists(LOCK_PATH):
+        return False
+    try:
+        fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def close_stale_sessions(conn):
+    if is_daemon_locked():
+        return
+    rows = conn.execute("SELECT id, started_at FROM sessions WHERE ended_at IS NULL").fetchall()
+    if not rows:
+        return
+    for row in rows:
+        seg = conn.execute("SELECT MAX(ended_at) AS end_ts FROM segments WHERE session_id = ?", (row["id"],)).fetchone()
+        end_ts = seg["end_ts"] if seg and seg["end_ts"] else row["started_at"]
+        conn.execute("UPDATE sessions SET ended_at = ? WHERE id = ?", (int(end_ts), row["id"]))
+    conn.commit()
+
+
+def record_tick(conn, session_id, now, delta_sec, classification, ctx, poll_seconds):
+    delta = int(round(delta_sec))
+    if delta <= 0:
+        return None
+    now_i = int(now)
+    date_s = local_date_str(now_i)
+    bucket = classification["bucket"]
+    if bucket not in RECORDABLE_BUCKETS:
+        bucket = "study"
+    subject = "" if bucket in ("distraction", "idle", "pending") else clamp_text(classification.get("subject", ""), 48)
+    topic = "Away" if bucket == "idle" else clamp_text(classification.get("topic", ""), 64)
+    source_type = "other" if bucket == "idle" else ctx.get("source_type", "other")
+    app_class = "" if bucket == "idle" else clamp_text(ctx.get("app_class", ""), 64)
+    title = "" if bucket == "idle" else clamp_text(ctx.get("clean_title", ""), 140)
+    channel = "" if bucket == "idle" else clamp_text(ctx.get("channel", ""), 64)
+    classifier = "idle" if bucket == "idle" else clamp_text(classification.get("classifier", "heuristic"), 24)
+    reason = "" if bucket == "idle" else clamp_text(classification.get("reason", ""), 100)
+
+    prev = conn.execute(
+        """
+        SELECT id, ended_at, bucket, subject, topic, source_type, app_class, title, channel
+        FROM segments
+        WHERE session_id = ? AND date = ?
+        ORDER BY id DESC LIMIT 1
+        """,
+        (session_id, date_s),
+    ).fetchone()
+
+    merge_gap = max(poll_seconds * 3, 45)
+    if (
+        prev is not None
+        and (now_i - int(prev["ended_at"])) <= merge_gap
+        and prev["bucket"] == bucket
+        and prev["subject"] == subject
+        and prev["topic"] == topic
+        and prev["source_type"] == source_type
+        and prev["app_class"] == app_class
+        and prev["title"] == title
+        and prev["channel"] == channel
+    ):
+        conn.execute(
+            "UPDATE segments SET ended_at = ?, duration_sec = duration_sec + ?, classifier = ?, reason = ? WHERE id = ?",
+            (now_i, delta, classifier, reason, prev["id"]),
+        )
+        conn.commit()
+        return int(prev["id"])
+
+    started_at = max(0, now_i - delta)
+    cur = conn.execute(
+        """
+        INSERT INTO segments (
+            session_id, date, started_at, ended_at, duration_sec,
+            bucket, subject, topic, source_type, app_class, title, channel, classifier, reason
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            session_id,
+            date_s,
+            started_at,
+            now_i,
+            delta,
+            bucket,
+            subject,
+            topic,
+            source_type,
+            app_class,
+            title,
+            channel,
+            classifier,
+            reason,
+        ),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def upgrade_provisional_segments(conn, session_id, ctx, final_cls, now_i, poll_seconds=10):
+    """Retroactively replace recent provisional/pending segments once AI finishes."""
+    bucket = final_cls.get("bucket", "study")
+    if bucket not in BUCKETS:
+        return
+    app_class = clamp_text(ctx.get("app_class", ""), 64)
+    title = clamp_text(ctx.get("clean_title", ""), 140)
+    channel = clamp_text(ctx.get("channel", ""), 64)
+    if not app_class and not title:
+        return
+    subject = "" if bucket == "distraction" else clamp_text(final_cls.get("subject", ""), 48)
+    topic = clamp_text(final_cls.get("topic", ""), 64)
+    classifier = clamp_text(final_cls.get("classifier", "heuristic"), 24)
+    reason = clamp_text(final_cls.get("reason", ""), 100)
+    cutoff = int(now_i) - 45
+
+    rows = conn.execute(
+        """
+        SELECT id FROM segments
+        WHERE session_id = ? AND ended_at >= ? AND classifier IN ('pending', 'heuristic')
+          AND app_class = ? AND title = ?
+        ORDER BY id ASC
+        """,
+        (session_id, cutoff, app_class, title),
+    ).fetchall()
+    if not rows:
+        return
+
+    for r in rows:
+        conn.execute(
+            """
+            UPDATE segments
+            SET bucket = ?, subject = ?, topic = ?, classifier = ?, reason = ?,
+                channel = CASE WHEN channel = '' THEN ? ELSE channel END
+            WHERE id = ?
+            """,
+            (bucket, subject, topic, classifier, reason, channel, r["id"]),
+        )
+
+    # Coalesce consecutive identical segments if upgrading made them match
+    merge_gap = max(poll_seconds * 3, 45)
+    all_rows = conn.execute(
+        """
+        SELECT id, date, started_at, ended_at, duration_sec, bucket, subject, topic,
+               source_type, app_class, title, channel
+        FROM segments
+        WHERE session_id = ? AND ended_at >= ?
+        ORDER BY id ASC
+        """,
+        (session_id, cutoff - merge_gap),
+    ).fetchall()
+    prev = None
+    for row in all_rows:
+        if (
+            prev is not None
+            and row["date"] == prev["date"]
+            and (int(row["started_at"]) - int(prev["ended_at"])) <= merge_gap
+            and row["bucket"] == prev["bucket"]
+            and row["subject"] == prev["subject"]
+            and row["topic"] == prev["topic"]
+            and row["source_type"] == prev["source_type"]
+            and row["app_class"] == prev["app_class"]
+            and row["title"] == prev["title"]
+            and row["channel"] == prev["channel"]
+        ):
+            conn.execute(
+                "UPDATE segments SET ended_at = ?, duration_sec = duration_sec + ?, classifier = ?, reason = ? WHERE id = ?",
+                (row["ended_at"], row["duration_sec"], classifier, reason, prev["id"]),
+            )
+            conn.execute("DELETE FROM segments WHERE id = ?", (row["id"],))
+            prev = conn.execute("SELECT * FROM segments WHERE id = ?", (prev["id"],)).fetchone()
+        else:
+            prev = row
+    conn.commit()
+
+
+# ---------------------------------------------------------------- window & source context
+def clean_browser_title(title):
+    s = clamp_text(title, 240)
+    if not s:
+        return ""
+    s = re.sub(r"^\(\d+\)\s+", "", s)
+    changed = True
+    while changed:
+        changed = False
+        for suffix in BROWSER_SUFFIXES:
+            if s.endswith(suffix):
+                s = s[: -len(suffix)].strip()
+                changed = True
+                break
+    return s
+
+
+def clean_youtube_title(title):
+    s = clean_browser_title(title)
+    low = s.lower()
+    for suffix in (" - youtube", " — youtube", " | youtube"):
+        if low.endswith(suffix):
+            return s[: -len(suffix)].strip()
+    return s
+
+
+def detect_ai_provider(clean_title):
+    low = clean_title.lower()
+    for token, label in (
+        ("chatgpt", "ChatGPT"),
+        ("openai", "ChatGPT"),
+        ("claude", "Claude"),
+        ("anthropic", "Claude"),
+        ("gemini", "Gemini"),
+        ("notebooklm", "NotebookLM"),
+        ("perplexity", "Perplexity"),
+        ("deepseek", "DeepSeek"),
+        ("le chat", "Mistral"),
+        ("t3 chat", "T3 Chat"),
+        ("grok", "Grok"),
+    ):
+        if token in low:
+            return label
+    return ""
+
+
+def detect_source_type(app_class, clean_title):
+    app = (app_class or "").lower()
+    low = (clean_title or "").lower()
+
+    if "youtube" in low or "youtu.be" in low:
+        return "youtube"
+
+    if any(t in low for t in ("chatgpt", "claude", "gemini", "perplexity", "deepseek", "notebooklm", "t3 chat", "le chat", "poe.com")):
+        return "ai_chat"
+
+    pdf_apps = ("zathura", "evince", "okular", "sioyek", "mupdf", "xreader", "qpdfview", "foliate", "calibre", "foxit", "masterpdfeditor")
+    if any(p in app for p in pdf_apps) or ".pdf" in low or low.endswith(" pdf"):
+        return "pdf"
+
+    notes_apps = ("obsidian", "logseq", "joplin", "notion", "anki", "xournal", "typora", "marktext", "zettlr", "simplenote")
+    notes_titles = ("obsidian", "notion", "logseq", "anki", "quizlet", "remnote", "onenote", "google docs", "hackmd", "overleaf", "notes")
+    if any(n in app for n in notes_apps) or any(n in low for n in notes_titles):
+        return "notes"
+
+    code_apps = ("code", "codium", "cursor", "zed", "neovide", "pycharm", "intellij", "clion", "goland", "webstorm", "rustrover", "android-studio", "emacs")
+    if any(c in app for c in code_apps):
+        return "code"
+
+    if any(b in app for b in BROWSER_KEYWORDS):
+        return "article"
+
+    if app in ("alacritty", "kitty", "foot", "wezterm", "ghostty", "org.wezfurlong.wezterm", "com.mitchellh.ghostty"):
+        if any(k in low for k in ("nvim", "vim", "hx ", "helix", "jupyter", "ipython", "python", "cargo", "gcc", "man ")):
+            return "code"
+        if any(k in low for k in ("notes", ".md", "wiki")):
+            return "notes"
+
+    return "other"
+
+
+def _norm_tokens(text):
+    return [t for t in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(t) > 1]
+
+
+def extract_mpris_channel(source_type, clean_title, mpris_info):
+    if source_type != "youtube" or not isinstance(mpris_info, dict):
+        return ""
+    ident = str(mpris_info.get("identity") or "").lower()
+    dbus_name = str(mpris_info.get("dbusName") or "").lower()
+    combined = ident + " " + dbus_name
+    if "spotify" in combined or "vlc" in combined or "mpd" in combined:
+        return ""
+    if not any(b in combined for b in BROWSER_KEYWORDS):
+        return ""
+    m_title = clean_youtube_title(mpris_info.get("title") or "")
+    w_title = clean_youtube_title(clean_title)
+    if not m_title or not w_title:
+        return ""
+    m_norm = " ".join(_norm_tokens(m_title))
+    w_norm = " ".join(_norm_tokens(w_title))
+    if not m_norm or not w_norm:
+        return ""
+    matched = m_norm in w_norm or w_norm in m_norm
+    if not matched:
+        m_set = set(m_norm.split())
+        w_set = set(w_norm.split())
+        overlap = len(m_set & w_set)
+        denom = max(1, min(len(m_set), len(w_set)))
+        matched = overlap >= 1 and (overlap / denom) >= 0.5
+    if not matched:
+        return ""
+    artist = clamp_text(mpris_info.get("artist") or "", 64)
+    if artist.lower().endswith(" - topic"):
+        artist = artist[:-8].strip()
+    return artist
+
+
+def get_active_window():
+    if shutil.which("hyprctl") is None:
+        return None
+    try:
+        res = subprocess.run(
+            ["hyprctl", "activewindow", "-j"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        data = json.loads(res.stdout)
+        if not isinstance(data, dict) or not data:
+            return None
+        at = data.get("at") or [0, 0]
+        size = data.get("size") or [0, 0]
+        app_class = clamp_text(data.get("class") or data.get("initialClass") or "", 64)
+        raw_title = clamp_text(data.get("title") or "", 240)
+        if not app_class and not raw_title:
+            return None
+        return {
+            "app_class": app_class,
+            "raw_title": raw_title,
+            "x": int(at[0]) if len(at) >= 2 else 0,
+            "y": int(at[1]) if len(at) >= 2 else 0,
+            "w": int(size[0]) if len(size) >= 2 else 0,
+            "h": int(size[1]) if len(size) >= 2 else 0,
+            "monitor": str(data.get("monitor") or ""),
+        }
+    except Exception:
+        return None
+
+
+def build_context(win, mpris_info=None):
+    if not win:
+        return {
+            "app_class": "",
+            "raw_title": "",
+            "clean_title": "",
+            "source_type": "other",
+            "channel": "",
+            "x": 0,
+            "y": 0,
+            "w": 0,
+            "h": 0,
+            "monitor": "",
+        }
+    clean_title = clean_browser_title(win.get("raw_title", ""))
+    app_class = win.get("app_class", "")
+    source_type = detect_source_type(app_class, clean_title)
+    channel = extract_mpris_channel(source_type, clean_title, mpris_info)
+    if not channel and source_type == "ai_chat":
+        channel = detect_ai_provider(clean_title)
+    return {
+        "app_class": app_class,
+        "raw_title": win.get("raw_title", ""),
+        "clean_title": clean_title,
+        "source_type": source_type,
+        "channel": channel,
+        "x": int(win.get("x", 0)),
+        "y": int(win.get("y", 0)),
+        "w": int(win.get("w", 0)),
+        "h": int(win.get("h", 0)),
+        "monitor": str(win.get("monitor", "")),
+    }
+
+
+def is_screen_locked():
+    if shutil.which("pgrep") is None:
+        return False
+    try:
+        res = subprocess.run(["pgrep", "-x", "hyprlock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.0)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- ephemeral capture & OCR
+def capture_window_png(ctx):
+    if shutil.which("grim") is None:
+        return None
+    w = int(ctx.get("w", 0))
+    h = int(ctx.get("h", 0))
+    x = int(ctx.get("x", 0))
+    y = int(ctx.get("y", 0))
+    if w >= 64 and h >= 64 and x >= 0 and y >= 0:
+        try:
+            res = subprocess.run(
+                ["grim", "-g", f"{x},{y} {w}x{h}", "-"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+            if res.returncode == 0 and res.stdout:
+                return res.stdout
+        except Exception:
+            pass
+    try:
+        res = subprocess.run(["grim", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3.0)
+        if res.returncode == 0 and res.stdout:
+            return res.stdout
+    except Exception:
+        pass
+    return None
+
+
+def prepare_image(png_bytes, max_width, fmt="PNG", quality=75):
+    if not png_bytes:
+        return None
+    if Image is None:
+        return png_bytes if fmt.upper() == "PNG" else None
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            w, h = img.size
+            if w > max_width and w > 0:
+                new_h = max(1, int(round(h * (max_width / float(w)))))
+                img = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            if fmt.upper() == "JPEG":
+                if img.mode != "RGB":
+                    img = img.convert("RGB")
+                img.save(buf, format="JPEG", quality=quality)
+            else:
+                img.save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception:
+        return png_bytes if fmt.upper() == "PNG" else None
+
+
+def clean_ocr_text(raw):
+    lines = []
+    seen = set()
+    for line in str(raw or "").splitlines():
+        s = re.sub(r"\s+", " ", line).strip()
+        if len(re.findall(r"[A-Za-z0-9]", s)) < 3:
+            continue
+        low = s.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        lines.append(s)
+    joined = "\n".join(lines)
+    return joined[:1400]
+
+
+def run_ocr(png_bytes):
+    if not png_bytes or shutil.which("tesseract") is None:
+        return ""
+    resized = prepare_image(png_bytes, max_width=1280, fmt="PNG")
+    if not resized:
+        return ""
+    try:
+        res = subprocess.run(
+            ["tesseract", "stdin", "stdout", "--psm", "6", "-l", "eng"],
+            input=resized,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return ""
+        return clean_ocr_text(res.stdout.decode("utf-8", errors="replace"))
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------------- classification helpers
+def normalize_channel(name):
+    return re.sub(r"\s+", " ", str(name or "")).strip().lower()
+
+
+def is_cs_tech_channel(channel, clean_title=""):
+    ch = normalize_channel(channel)
+    if ch:
+        if ch in ALL_CS_TECH_CHANNELS:
+            return True
+        for known in ALL_CS_TECH_CHANNELS:
+            if len(known) >= 6 and known in ch:
+                return True
+    low = (clean_title or "").lower()
+    for known in ALL_CS_TECH_CHANNELS:
+        if len(known) >= 7 and known in low:
+            return True
+    return False
+
+
+def is_academic_channel(channel, clean_title=""):
+    ch = normalize_channel(channel)
+    if ch:
+        if ch in ACADEMIC_CHANNELS:
+            return True
+        for known in ACADEMIC_CHANNELS:
+            if len(known) >= 6 and known in ch:
+                return True
+    low = (clean_title or "").lower()
+    for known in ACADEMIC_CHANNELS:
+        if len(known) >= 7 and known in low:
+            return True
+    return False
+
+
+def is_entertainment_channel(channel):
+    ch = normalize_channel(channel)
+    if not ch:
+        return False
+    return any(tok in ch for tok in ENTERTAINMENT_CHANNEL_TOKENS)
+
+
+def _kw_match(low_text, keywords):
+    for kw in keywords:
+        clean_kw = kw.strip()
+        if not clean_kw:
+            continue
+        pat = r"(?<![a-z0-9])" + re.escape(clean_kw)
+        if len(clean_kw) <= 4 or kw.endswith(" "):
+            pat += r"(?![a-z0-9])"
+        if re.search(pat, low_text):
+            return True
+    return False
+
+
+def infer_subject_from_text(text, default_subject=""):
+    low = (text or "").lower()
+    for subject, keywords in SUBJECT_PATTERNS:
+        if _kw_match(low, keywords):
+            return subject
+    return default_subject
+
+
+def extract_topic_from_context(ctx, ocr_text=""):
+    title = clean_youtube_title(ctx.get("clean_title") or "")
+    title = re.sub(r"\s*\|\s*(ChatGPT|Claude|Gemini|Perplexity|DeepSeek|Obsidian|Notion).*$", "", title, flags=re.IGNORECASE).strip()
+    title = re.sub(r"\.(pdf|md|txt)$", "", title, flags=re.IGNORECASE).strip()
+    if title and title.lower() not in ("youtube", "chatgpt", "claude", "gemini", "new tab", "home"):
+        return clamp_text(title, 64)
+    for line in str(ocr_text or "").splitlines():
+        s = clamp_text(line, 64)
+        if len(s) >= 6:
+            return s
+    return clamp_text(ctx.get("app_class") or "Session", 64)
+
+
+def match_user_rule(conn, ctx):
+    ch = normalize_channel(ctx.get("channel"))
+    app = (ctx.get("app_class") or "").strip().lower()
+    title = (ctx.get("clean_title") or "").strip().lower()
+
+    if ch:
+        row = conn.execute(
+            "SELECT bucket, subject, topic FROM rules WHERE match_type = 'channel' AND pattern = ? LIMIT 1",
+            (ch,),
+        ).fetchone()
+        if row:
+            return {
+                "bucket": row["bucket"],
+                "subject": row["subject"],
+                "topic": row["topic"] or extract_topic_from_context(ctx),
+                "classifier": "rule",
+                "reason": f"Saved rule for {ctx.get('channel')}",
+            }
+
+    app_title = f"{app}|{title}"
+    if app and title:
+        row = conn.execute(
+            "SELECT bucket, subject, topic FROM rules WHERE match_type = 'app_title' AND pattern = ? LIMIT 1",
+            (app_title,),
+        ).fetchone()
+        if row:
+            return {
+                "bucket": row["bucket"],
+                "subject": row["subject"],
+                "topic": row["topic"] or extract_topic_from_context(ctx),
+                "classifier": "rule",
+                "reason": "Saved title rule",
+            }
+
+    if title:
+        rows = conn.execute(
+            "SELECT pattern, bucket, subject, topic FROM rules WHERE match_type = 'title_contains' ORDER BY length(pattern) DESC"
+        ).fetchall()
+        for row in rows:
+            if row["pattern"] and row["pattern"] in title:
+                return {
+                    "bucket": row["bucket"],
+                    "subject": row["subject"],
+                    "topic": row["topic"] or extract_topic_from_context(ctx),
+                    "classifier": "rule",
+                    "reason": f"Saved rule ({row['pattern'][:24]})",
+                }
+    return None
+
+
+def cache_key_for(ctx):
+    raw = "|".join(
+        [
+            (ctx.get("app_class") or "").strip().lower(),
+            (ctx.get("clean_title") or "").strip().lower(),
+            normalize_channel(ctx.get("channel")),
+        ]
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def cache_ttl_for(ctx):
+    st = ctx.get("source_type", "other")
+    low = (ctx.get("clean_title") or "").strip().lower()
+    if st in ("ai_chat", "notes", "code"):
+        return 60
+    if st == "youtube" and clean_youtube_title(low) in ("", "youtube", "home"):
+        return 60
+    if st == "pdf":
+        if low in ("document.pdf", "lecture.pdf", "notes.pdf", "slides.pdf", "book.pdf"):
+            return 60
+        return 180
+    if st in ("youtube", "article"):
+        return 6 * 3600
+    return 120
+
+
+def lookup_cache(conn, ctx, now=None):
+    now_i = int(now if now is not None else time.time())
+    key = cache_key_for(ctx)
+    row = conn.execute(
+        "SELECT bucket, subject, topic, reason, classifier, expires_at FROM classification_cache WHERE cache_key = ?",
+        (key,),
+    ).fetchone()
+    if not row:
+        return None
+    if int(row["expires_at"]) <= now_i:
+        conn.execute("DELETE FROM classification_cache WHERE cache_key = ?", (key,))
+        conn.commit()
+        return None
+    return {
+        "bucket": row["bucket"],
+        "subject": row["subject"],
+        "topic": row["topic"],
+        "reason": row["reason"],
+        "classifier": "cache",
+    }
+
+
+def store_cache(conn, ctx, result, now=None):
+    if result.get("classifier") in ("rule", "pending"):
+        return
+    now_i = int(now if now is not None else time.time())
+    ttl = cache_ttl_for(ctx)
+    if result.get("classifier") == "heuristic":
+        ttl = min(ttl, 45)
+    keys = [cache_key_for(ctx)]
+    if (
+        ctx.get("source_type") == "youtube"
+        and normalize_channel(ctx.get("channel"))
+        and clean_youtube_title(ctx.get("clean_title") or "").lower() not in ("", "youtube", "home")
+    ):
+        no_ch_key = cache_key_for(dict(ctx, channel=""))
+        if no_ch_key not in keys:
+            keys.append(no_ch_key)
+    for key in keys:
+        conn.execute(
+            """
+            INSERT INTO classification_cache (cache_key, bucket, subject, topic, reason, classifier, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                bucket = excluded.bucket,
+                subject = excluded.subject,
+                topic = excluded.topic,
+                reason = excluded.reason,
+                classifier = excluded.classifier,
+                expires_at = excluded.expires_at
+            """,
+            (
+                key,
+                result["bucket"],
+                result["subject"],
+                result["topic"],
+                result["reason"],
+                result["classifier"],
+                now_i + ttl,
+            ),
+        )
+    conn.commit()
+
+
+def recent_subjects(conn, limit=12):
+    cutoff = int(time.time()) - 14 * 86400
+    rows = conn.execute(
+        """
+        SELECT subject, SUM(duration_sec) AS total_sec
+        FROM segments
+        WHERE bucket = 'study' AND subject != '' AND ended_at >= ?
+        GROUP BY subject
+        ORDER BY MAX(ended_at) DESC, total_sec DESC
+        LIMIT ?
+        """,
+        (cutoff, limit),
+    ).fetchall()
+    return [r["subject"] for r in rows if r["subject"]]
+
+
+def classify_heuristic(ctx, ocr_text="", provisional=False):
+    app = (ctx.get("app_class") or "").lower()
+    title = ctx.get("clean_title") or ""
+    low_title = title.lower()
+    low_all = (title + "\n" + (ocr_text or "")).lower()
+    channel = ctx.get("channel") or ""
+    source_type = ctx.get("source_type", "other")
+    topic = extract_topic_from_context(ctx, ocr_text)
+
+    if is_academic_channel(channel, title):
+        subj = infer_subject_from_text(low_all, "Computer Science" if _kw_match(low_all, ("cs", "algorithm", "data structure")) else "Mathematics & Science")
+        return {
+            "bucket": "study",
+            "subject": subj,
+            "topic": topic,
+            "classifier": "heuristic",
+            "reason": f"Academic channel ({channel or 'lecture'})",
+        }
+
+    if is_cs_tech_channel(channel, title):
+        subj = infer_subject_from_text(low_all, "CS & Tech")
+        return {
+            "bucket": "tech_learning",
+            "subject": subj,
+            "topic": topic,
+            "classifier": "heuristic",
+            "reason": f"CS/tech channel ({channel or 'tech'})",
+        }
+
+    if app.startswith("steam_app_") or any(p in low_title for p in ENTERTAINMENT_PLATFORMS) or is_entertainment_channel(channel):
+        return {
+            "bucket": "distraction",
+            "subject": "",
+            "topic": topic,
+            "classifier": "heuristic",
+            "reason": "Entertainment channel or platform",
+        }
+
+    has_study_kw = _kw_match(low_all, STUDY_KEYWORDS)
+    has_tech_kw = _kw_match(low_all, TECH_KEYWORDS)
+    has_distract_kw = _kw_match(low_title, DISTRACTION_KEYWORDS)
+
+    if has_distract_kw and not (has_study_kw or has_tech_kw):
+        return {
+            "bucket": "distraction",
+            "subject": "",
+            "topic": topic,
+            "classifier": "heuristic",
+            "reason": "Entertainment / video clip keywords",
+        }
+
+    if source_type in ("pdf", "notes", "ai_chat"):
+        subj = infer_subject_from_text(low_all)
+        if not subj:
+            if has_tech_kw:
+                subj = "CS & Tech"
+            elif source_type == "ai_chat":
+                subj = "AI Study"
+            elif source_type == "pdf":
+                subj = "Reading & PDFs"
+            else:
+                subj = "Study Notes"
+        return {
+            "bucket": "study",
+            "subject": subj,
+            "topic": topic,
+            "classifier": "heuristic",
+            "reason": f"{source_type.replace('_', ' ')} heuristic",
+        }
+
+    if has_study_kw:
+        subj = infer_subject_from_text(low_all, "General Study")
+        return {
+            "bucket": "study",
+            "subject": subj,
+            "topic": topic,
+            "classifier": "heuristic",
+            "reason": "Study keywords",
+        }
+
+    if has_tech_kw or source_type == "code":
+        subj = infer_subject_from_text(low_all, "CS & Tech")
+        return {
+            "bucket": "tech_learning",
+            "subject": subj,
+            "topic": topic,
+            "classifier": "heuristic",
+            "reason": "CS & tech keywords",
+        }
+
+    if source_type == "article":
+        subj = infer_subject_from_text(low_all, "Reading")
+        return {
+            "bucket": "study",
+            "subject": subj,
+            "topic": topic,
+            "classifier": "heuristic",
+            "reason": "Web article heuristic",
+        }
+
+    if source_type == "youtube":
+        if provisional:
+            return {
+                "bucket": "pending",
+                "subject": "",
+                "topic": topic,
+                "classifier": "pending",
+                "reason": "Waiting for local AI",
+            }
+        return {
+            "bucket": "distraction",
+            "subject": "",
+            "topic": topic,
+            "classifier": "heuristic",
+            "reason": "Unclassified YouTube video",
+        }
+
+    subj = infer_subject_from_text(low_all, "General Study")
+    return {
+        "bucket": "study",
+        "subject": subj,
+        "topic": topic,
+        "classifier": "heuristic",
+        "reason": "Local fallback",
+    }
+
+
+# ---------------------------------------------------------------- local Ollama
+def select_model(configured_model, available_models):
+    avail = [m for m in (available_models or []) if isinstance(m, str) and m.strip()]
+    cfg_m = (configured_model or "auto").strip()
+    if cfg_m and cfg_m != "auto":
+        if cfg_m in avail:
+            return cfg_m
+        for m in avail:
+            if m == cfg_m or m.startswith(cfg_m + ":"):
+                return m
+        return cfg_m
+
+    if not avail:
+        return None
+    if "gemma3:4b" in avail:
+        return "gemma3:4b"
+    for m in avail:
+        if m.startswith("gemma3:") and not m.startswith("gemma3:1b"):
+            return m
+    for prefix in ("gemma3:", "qwen2.5vl", "qwen2.5", "llama3.2", "llama3.1", "mistral", "moondream"):
+        for m in avail:
+            if m.startswith(prefix):
+                return m
+    return avail[0]
+
+
+def is_vision_model(model_name):
+    low = (model_name or "").strip().lower()
+    if not low or low.startswith("gemma3:1b"):
+        return False
+    return any(p in low for p in ("gemma3", "moondream", "llava", "qwen2.5vl", "minicpm-v", "llama3.2-vision", "bakllava"))
+
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class OllamaManager:
+    def __init__(self, url, cpu_only=True, auto_start=True):
+        self.url = validate_localhost_url(url) or DEFAULTS["ollama_url"]
+        self.cpu_only = bool(cpu_only)
+        self.auto_start = bool(auto_start)
+        self.owned_proc = None
+        self.last_models = []
+        self.online = False
+        self._lock = threading.Lock()
+
+    def update(self, url, cpu_only, auto_start):
+        self.url = validate_localhost_url(url) or DEFAULTS["ollama_url"]
+        self.cpu_only = bool(cpu_only)
+        self.auto_start = bool(auto_start)
+
+    def probe_tags(self, timeout=1.5):
+        req = urllib.request.Request(f"{self.url}/api/tags", method="GET")
+        try:
+            with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    self.online = False
+                    return False, []
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                models = [m.get("name", "") for m in data.get("models", []) if isinstance(m, dict) and m.get("name")]
+                self.last_models = models
+                self.online = True
+                return True, models
+        except Exception:
+            self.online = False
+            return False, []
+
+    def ensure_running(self, wait_sec=8.0):
+        ok, models = self.probe_tags(timeout=1.5)
+        if ok:
+            return True, models
+        if not self.auto_start or shutil.which("ollama") is None:
+            return False, []
+        with self._lock:
+            ok, models = self.probe_tags(timeout=1.0)
+            if ok:
+                return True, models
+            if self.owned_proc is None or self.owned_proc.poll() is not None:
+                parsed = urllib.parse.urlparse(self.url)
+                env = os.environ.copy()
+                env["OLLAMA_HOST"] = parsed.netloc
+                env["OLLAMA_KEEP_ALIVE"] = "3m"
+                if self.cpu_only:
+                    env["CUDA_VISIBLE_DEVICES"] = ""
+                    env["ROCR_VISIBLE_DEVICES"] = ""
+                    env["HIP_VISIBLE_DEVICES"] = ""
+                    env["GGML_VK_VISIBLE_DEVICES"] = ""
+                try:
+                    self.owned_proc = subprocess.Popen(
+                        ["ollama", "serve"],
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                except Exception:
+                    self.owned_proc = None
+                    return False, []
+
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            ok, models = self.probe_tags(timeout=1.0)
+            if ok:
+                return True, models
+            time.sleep(0.3)
+        return False, []
+
+    def chat_json(self, payload, timeout=18.0):
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.url}/api/chat",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def stop_owned(self):
+        with self._lock:
+            proc = self.owned_proc
+            self.owned_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
+def _strip_json_fences(text):
+    s = str(text or "").strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[a-zA-Z]*\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+    return s.strip()
+
+
+def classify_with_ollama(ctx, ocr_text, png_bytes, subjects_hint, cfg, ollama_mgr):
+    ok, models = ollama_mgr.probe_tags(timeout=1.2)
+    if not ok and cfg.get("auto_start_ollama", True):
+        ok, models = ollama_mgr.ensure_running(wait_sec=5.0)
+    if not ok:
+        return None, ""
+
+    model = select_model(cfg.get("model", "auto"), models)
+    if not model:
+        return None, ""
+
+    ch = ctx.get("channel") or ""
+    cs_allowlisted = is_cs_tech_channel(ch, ctx.get("clean_title", ""))
+    subjects_line = ", ".join(subjects_hint) if subjects_hint else "(none yet - infer a clear, standard subject name)"
+    ocr_excerpt = (ocr_text or "").strip()[:1200]
+
+    prompt = (
+        "Classify the user's current computer activity accurately for a study tracker.\n"
+        "Pick ONE bucket based strictly on what is on screen right now:\n"
+        "- study: active academic studying, university/exam lectures (e.g. Operations Research, Linear Programming, Simplex, Transportation Problem, math, science, CS theory), textbooks, PDFs, problem solvers (e.g. Solve LPP, WolframAlpha), study notes, flashcards, or AI chats solving academic questions.\n"
+        "- tech_learning: general CS, programming, AI/ML news, Linux/CLI/dev tools, or CS/tech channels (Fireship, bigboxswe, Computerphile, ThePrimeagen, Low Level Learning). NEVER mark CS/tech/AI channels as distraction, and do NOT force unrelated terminal/file-manager utility windows into an academic subject unless actual coursework is visible.\n"
+        "- distraction: music videos, song covers, Live Lounge, VEVO, concerts, comedy, standup, movie/TV clips, trailers, memes, gaming, vlogs, social feeds, unrelated entertainment.\n\n"
+        f"Recent study subjects (if this genuinely belongs to the same course, reuse the exact name—e.g. Operations Research covers Simplex, LPP, Transportation Problem): {subjects_line}\n"
+        f"Source type: {ctx.get('source_type', 'other')}\n"
+        f"App: {ctx.get('app_class', '')}\n"
+        f"Window title: {ctx.get('clean_title', '')}\n"
+        f"Channel/provider: {ch or 'unknown'}\n"
+        f"Known CS/AI/tech channel allowlisted: {'yes' if cs_allowlisted else 'no'}\n"
+        f"OCR excerpt:\n{ocr_excerpt or '(very little readable text)'}\n\n"
+        "Return strict JSON with keys:\n"
+        '- bucket: "study", "tech_learning", or "distraction"\n'
+        '- subject: concise subject name (e.g. "Operations Research", "Operating Systems", "Linear Algebra") or "" for distraction\n'
+        "- topic: concise specific topic covered right now (2-7 words)\n"
+        "- reason: short reason under 12 words\n"
+    )
+
+    msg = {"role": "user", "content": prompt}
+    classifier_tag = "ollama_text"
+    if len(ocr_excerpt) < 80 and cfg.get("vision_fallback", True) and is_vision_model(model) and png_bytes:
+        jpg = prepare_image(png_bytes, max_width=640, fmt="JPEG", quality=75)
+        if jpg:
+            msg["images"] = [base64.b64encode(jpg).decode("ascii")]
+            classifier_tag = "ollama_vision"
+
+    options = {"temperature": 0.1, "num_predict": 140}
+    if cfg.get("cpu_only", True):
+        options["num_gpu"] = 0
+
+    payload = {
+        "model": model,
+        "messages": [msg],
+        "stream": False,
+        "keep_alive": "3m",
+        "format": {
+            "type": "object",
+            "properties": {
+                "bucket": {"type": "string", "enum": ["study", "tech_learning", "distraction"]},
+                "subject": {"type": "string"},
+                "topic": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+            "required": ["bucket", "subject", "topic", "reason"],
+        },
+        "options": options,
+    }
+
+    try:
+        raw_resp = ollama_mgr.chat_json(payload, timeout=20.0)
+        content = _strip_json_fences((raw_resp.get("message") or {}).get("content", ""))
+        parsed = json.loads(content)
+    except Exception:
+        return None, model
+
+    bucket = str(parsed.get("bucket") or "").strip().lower()
+    if bucket not in BUCKETS:
+        return None, model
+
+    subject = clamp_text(parsed.get("subject") or "", 48)
+    topic = clamp_text(parsed.get("topic") or "", 64) or extract_topic_from_context(ctx, ocr_text)
+    reason = clamp_text(parsed.get("reason") or "", 100) or "Local Ollama"
+
+    if cs_allowlisted and bucket == "distraction":
+        bucket = "study" if is_academic_channel(ch, ctx.get("clean_title", "")) else "tech_learning"
+        if not subject:
+            subject = infer_subject_from_text(ctx.get("clean_title", "") + " " + ocr_excerpt, "CS & Tech")
+        reason = "CS/tech channel allowlist"
+
+    if bucket == "distraction":
+        subject = ""
+    elif bucket == "study" and not subject:
+        subject = infer_subject_from_text(ctx.get("clean_title", "") + " " + ocr_excerpt, "General Study")
+    elif bucket == "tech_learning" and not subject:
+        subject = "CS & Tech"
+
+    return {
+        "bucket": bucket,
+        "subject": subject,
+        "topic": topic,
+        "classifier": classifier_tag,
+        "reason": reason,
+    }, model
+
+
+def classify_context(conn, ctx, cfg, ollama_mgr, allow_capture=True):
+    # Tier 1: user-learned rules
+    rule_hit = match_user_rule(conn, ctx)
+    if rule_hit is not None:
+        return rule_hit, ""
+
+    # Tier 2: classification cache
+    cache_hit = lookup_cache(conn, ctx)
+    if cache_hit is not None:
+        return cache_hit, ""
+
+    # Capture + OCR in RAM only when cache & rules missed
+    png_bytes = capture_window_png(ctx) if allow_capture else None
+    ocr_text = run_ocr(png_bytes) if png_bytes else ""
+
+    # Tier 3: local Ollama
+    subjects_hint = recent_subjects(conn)
+    llm_res, active_model = classify_with_ollama(ctx, ocr_text, png_bytes, subjects_hint, cfg, ollama_mgr)
+    if llm_res is not None:
+        store_cache(conn, ctx, llm_res)
+        return llm_res, active_model
+
+    # Tier 4: deterministic local heuristics
+    heur_res = classify_heuristic(ctx, ocr_text)
+    store_cache(conn, ctx, heur_res)
+    return heur_res, active_model
+
+
+# ---------------------------------------------------------------- snapshots & queries
+def compute_day_totals(conn, date_s, count_tech):
+    rows = conn.execute(
+        "SELECT bucket, COALESCE(SUM(duration_sec), 0) AS total FROM segments WHERE date = ? GROUP BY bucket",
+        (date_s,),
+    ).fetchall()
+    buckets = {b: 0 for b in ALL_BUCKETS}
+    for r in rows:
+        b = r["bucket"]
+        if b in buckets:
+            buckets[b] = int(r["total"] or 0)
+    study_sec = buckets["study"]
+    tech_sec = buckets["tech_learning"]
+    distraction_sec = buckets["distraction"]
+    idle_sec = buckets["idle"]
+    productive_sec = study_sec + (tech_sec if count_tech else 0)
+    denom = productive_sec + distraction_sec
+    focus_pct = 100 if denom == 0 else int(round((100.0 * productive_sec) / denom))
+    return {
+        "study_sec": study_sec,
+        "tech_sec": tech_sec,
+        "distraction_sec": distraction_sec,
+        "idle_sec": idle_sec,
+        "productive_sec": productive_sec,
+        "focus_pct": focus_pct,
+    }
+
+
+def query_subjects(conn, date_s):
+    rows = conn.execute(
+        """
+        SELECT subject, topic, source_type, SUM(duration_sec) AS dur
+        FROM segments
+        WHERE date = ? AND bucket = 'study'
+        GROUP BY subject, topic, source_type
+        ORDER BY dur DESC
+        """,
+        (date_s,),
+    ).fetchall()
+
+    subj_map = {}
+    for r in rows:
+        subj = r["subject"] or "General Study"
+        topic = r["topic"] or "Study Session"
+        src = r["source_type"] or "other"
+        dur = int(r["dur"] or 0)
+        if dur <= 0:
+            continue
+        entry = subj_map.setdefault(subj, {"name": subj, "duration_sec": 0, "topics_map": {}})
+        entry["duration_sec"] += dur
+        t_entry = entry["topics_map"].setdefault(topic, {"name": topic, "duration_sec": 0, "sources": set()})
+        t_entry["duration_sec"] += dur
+        t_entry["sources"].add(src)
+
+    subjects = []
+    for subj in sorted(subj_map.values(), key=lambda x: x["duration_sec"], reverse=True):
+        topics = []
+        for t in sorted(subj["topics_map"].values(), key=lambda x: x["duration_sec"], reverse=True):
+            topics.append(
+                {
+                    "name": t["name"],
+                    "duration_sec": t["duration_sec"],
+                    "sources": sorted(t["sources"]),
+                }
+            )
+        subjects.append({"name": subj["name"], "duration_sec": subj["duration_sec"], "topics": topics})
+    return subjects
+
+
+def query_bucket_items(conn, date_s, bucket):
+    rows = conn.execute(
+        """
+        SELECT topic, subject, title, channel, source_type, SUM(duration_sec) AS dur
+        FROM segments
+        WHERE date = ? AND bucket = ?
+        GROUP BY topic, subject, title, channel, source_type
+        ORDER BY dur DESC
+        LIMIT 25
+        """,
+        (date_s, bucket),
+    ).fetchall()
+    out = []
+    for r in rows:
+        label = r["topic"] or r["title"] or r["subject"] or "Session"
+        out.append(
+            {
+                "label": label,
+                "subject": r["subject"],
+                "channel": r["channel"],
+                "source_type": r["source_type"],
+                "duration_sec": int(r["dur"] or 0),
+            }
+        )
+    return out
+
+
+def query_recent(conn, date_s, limit=20):
+    rows = conn.execute(
+        """
+        SELECT id, started_at, ended_at, duration_sec, bucket, subject, topic,
+               source_type, app_class, title, channel, classifier, reason
+        FROM segments
+        WHERE date = ? AND bucket NOT IN ('idle', 'pending')
+        ORDER BY ended_at DESC, id DESC
+        LIMIT ?
+        """,
+        (date_s, limit),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def query_week(conn, count_tech, end_date_s=None):
+    if end_date_s and valid_date_str(end_date_s):
+        base_ts = time.mktime(time.strptime(end_date_s, "%Y-%m-%d")) + 43200
+    else:
+        base_ts = time.time()
+    out = []
+    for offset in range(6, -1, -1):
+        ts = base_ts - offset * 86400
+        lt = time.localtime(ts)
+        ds = time.strftime("%Y-%m-%d", lt)
+        label = time.strftime("%a", lt)[:3]
+        t = compute_day_totals(conn, ds, count_tech)
+        out.append(
+            {
+                "date": ds,
+                "label": label,
+                "study_sec": t["study_sec"],
+                "tech_sec": t["tech_sec"],
+                "distraction_sec": t["distraction_sec"],
+                "productive_sec": t["productive_sec"],
+                "focus_pct": t["focus_pct"],
+            }
+        )
+    return out
+
+
+def query_rules(conn):
+    rows = conn.execute(
+        "SELECT id, match_type, pattern, bucket, subject, topic FROM rules ORDER BY id DESC LIMIT 50"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_capabilities(cfg, ollama_mgr=None):
+    mgr = ollama_mgr or OllamaManager(cfg["ollama_url"], cfg["cpu_only"], cfg["auto_start_ollama"])
+    ollama_up, models = mgr.probe_tags(timeout=0.6)
+    selected = select_model(cfg.get("model", "auto"), models) if ollama_up else ""
+    return {
+        "hyprctl": shutil.which("hyprctl") is not None,
+        "grim": shutil.which("grim") is not None,
+        "tesseract": shutil.which("tesseract") is not None,
+        "ollama_bin": shutil.which("ollama") is not None,
+        "ollama_up": ollama_up,
+        "models": models,
+        "active_model": selected or "",
+        "wl_copy": shutil.which("wl-copy") is not None,
+        "notify_send": shutil.which("notify-send") is not None,
+        "pil": Image is not None,
+    }
+
+
+def build_snapshot(conn, cfg, date_s=None, live=None, ollama_mgr=None):
+    today_s = local_date_str()
+    sel = date_s if valid_date_str(date_s) else today_s
+    count_tech = bool(cfg.get("count_tech_as_productive", True))
+    totals = compute_day_totals(conn, sel, count_tech)
+    totals["goal_sec"] = int(cfg.get("daily_goal_min", 180)) * 60
+
+    if live is None:
+        live = {
+            "active": False,
+            "paused": False,
+            "idle": False,
+            "bucket": "",
+            "subject": "",
+            "topic": "",
+            "source_type": "",
+            "app_class": "",
+            "title": "",
+            "channel": "",
+            "classifier": "",
+            "reason": "",
+            "consecutive_distraction_sec": 0,
+            "distracted_alert": False,
+            "active_model": "",
+            "segment_id": 0,
+        }
+
+    return {
+        "date": sel,
+        "today": today_s,
+        "totals": totals,
+        "subjects": query_subjects(conn, sel),
+        "tech_items": query_bucket_items(conn, sel, "tech_learning"),
+        "distractions": query_bucket_items(conn, sel, "distraction"),
+        "recent": query_recent(conn, sel),
+        "week": query_week(conn, count_tech, today_s),
+        "rules": query_rules(conn),
+        "config": cfg,
+        "live": live,
+        "capabilities": get_capabilities(cfg, ollama_mgr),
+    }
+
+
+# ---------------------------------------------------------------- retag, rules, export
+def _save_rule(conn, match_type, pattern, bucket, subject, topic):
+    if match_type not in RULE_TYPES:
+        return
+    pat = normalize_channel(pattern) if match_type == "channel" else str(pattern or "").strip().lower()
+    if not pat:
+        return
+    subj = "" if bucket == "distraction" else clamp_text(subject, 48)
+    top = clamp_text(topic, 64)
+    conn.execute(
+        """
+        INSERT INTO rules (match_type, pattern, bucket, subject, topic, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(match_type, pattern) DO UPDATE SET
+            bucket = excluded.bucket,
+            subject = excluded.subject,
+            topic = excluded.topic,
+            created_at = excluded.created_at
+        """,
+        (match_type, pat[:180], bucket, subj, top, int(time.time())),
+    )
+
+
+def _clear_cache_entry(conn, app_class, clean_title, channel):
+    for ch in {channel, ""}:
+        key = cache_key_for({"app_class": app_class, "clean_title": clean_title, "channel": ch})
+        conn.execute("DELETE FROM classification_cache WHERE cache_key = ?", (key,))
+
+
+def apply_retag(conn, seg_id, bucket, subject, topic, remember_type="", remember_pattern=""):
+    if bucket not in BUCKETS:
+        raise ValueError(f"invalid bucket: {bucket}")
+    row = conn.execute(
+        "SELECT id, date, app_class, title, channel FROM segments WHERE id = ?",
+        (int(seg_id),),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"segment {seg_id} not found")
+
+    top = clamp_text(topic, 64) or clamp_text(row["title"], 64) or "Study Session"
+    if bucket == "distraction":
+        subj = ""
+    elif bucket == "tech_learning":
+        subj = clamp_text(subject, 48) or "CS & Tech"
+    else:
+        subj = clamp_text(subject, 48) or infer_subject_from_text(f"{row['title']} {top}", "General Study")
+
+    conn.execute(
+        """
+        UPDATE segments
+        SET bucket = ?, subject = ?, topic = ?, classifier = 'manual', reason = 'User correction'
+        WHERE date = ? AND app_class = ? AND title = ? AND channel = ?
+        """,
+        (bucket, subj, top, row["date"], row["app_class"], row["title"], row["channel"]),
+    )
+    _clear_cache_entry(conn, row["app_class"], row["title"], row["channel"])
+    if remember_type and remember_pattern:
+        _save_rule(conn, remember_type, remember_pattern, bucket, subj, top)
+    conn.commit()
+    return row["date"]
+
+
+def apply_retag_live(conn, bucket, subject, topic, app_class, title, channel, remember_type="", remember_pattern=""):
+    if bucket not in BUCKETS:
+        raise ValueError(f"invalid bucket: {bucket}")
+    today_s = local_date_str()
+    clean_t = clean_browser_title(title)
+    app_c = clamp_text(app_class, 64)
+    ch = clamp_text(channel, 64)
+    top = clamp_text(topic, 64) or clamp_text(clean_t, 64) or "Study Session"
+    if bucket == "distraction":
+        subj = ""
+    elif bucket == "tech_learning":
+        subj = clamp_text(subject, 48) or "CS & Tech"
+    else:
+        subj = clamp_text(subject, 48) or infer_subject_from_text(f"{clean_t} {top}", "General Study")
+
+    conn.execute(
+        """
+        UPDATE segments
+        SET bucket = ?, subject = ?, topic = ?, classifier = 'manual', reason = 'User correction'
+        WHERE date = ? AND app_class = ? AND title = ? AND channel = ?
+        """,
+        (bucket, subj, top, today_s, app_c, clean_t, ch),
+    )
+    _clear_cache_entry(conn, app_c, clean_t, ch)
+    if remember_type and remember_pattern:
+        _save_rule(conn, remember_type, remember_pattern, bucket, subj, top)
+    conn.commit()
+    return today_s
+
+
+def format_duration(sec):
+    s = max(0, int(round(sec)))
+    if s < 60:
+        return f"{s}s" if s > 0 else "0m"
+    m = s // 60
+    h = m // 60
+    rem = m % 60
+    if h > 0:
+        return f"{h}h {rem}m" if rem > 0 else f"{h}h"
+    return f"{m}m"
+
+
+def build_markdown(snap):
+    t = snap["totals"]
+    lines = [
+        f"# Study Summary — {snap['date']}",
+        "",
+        f"- **Studied:** {format_duration(t['study_sec'])}",
+        f"- **Tech / CS Learning:** {format_duration(t['tech_sec'])}",
+        f"- **Distracted:** {format_duration(t['distraction_sec'])}",
+        f"- **Away / Idle:** {format_duration(t['idle_sec'])}",
+        f"- **Focus Score:** {t['focus_pct']}%",
+        "",
+    ]
+    if snap["subjects"]:
+        lines.append("## Subjects & Topics")
+        lines.append("")
+        for subj in snap["subjects"]:
+            lines.append(f"### {subj['name']} ({format_duration(subj['duration_sec'])})")
+            for topic in subj["topics"]:
+                srcs = ", ".join(topic["sources"]) if topic["sources"] else "other"
+                lines.append(f"- {topic['name']} — {format_duration(topic['duration_sec'])} ({srcs})")
+            lines.append("")
+    if snap["tech_items"]:
+        lines.append("## Tech & CS Learning")
+        lines.append("")
+        for item in snap["tech_items"]:
+            ch = f" · {item['channel']}" if item["channel"] else ""
+            lines.append(f"- {item['label']}{ch} — {format_duration(item['duration_sec'])}")
+        lines.append("")
+    if snap["distractions"]:
+        lines.append("## Distractions")
+        lines.append("")
+        for item in snap["distractions"]:
+            lines.append(f"- {item['label']} — {format_duration(item['duration_sec'])}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def export_summary(conn, cfg, date_s=None, copy=False):
+    ensure_state_dir()
+    snap = build_snapshot(conn, cfg, date_s=date_s)
+    md = build_markdown(snap)
+    out_path = os.path.join(SUMMARIES_DIR, f"{snap['date']}.md")
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(md)
+    copied = False
+    if copy and shutil.which("wl-copy") is not None:
+        try:
+            res = subprocess.run(["wl-copy"], input=md.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3.0)
+            copied = res.returncode == 0
+        except Exception:
+            copied = False
+    return {"ok": True, "date": snap["date"], "path": out_path, "copied": copied, "markdown": md}
+
+
+# ---------------------------------------------------------------- daemon loop
+def send_nudge(minutes, topic, last_subject):
+    if shutil.which("notify-send") is None:
+        return
+    topic_txt = clamp_text(topic, 42) or "distractions"
+    if last_subject:
+        body = f"Distracted for {minutes}m ({topic_txt}). Back to {last_subject}?"
+    else:
+        body = f"Distracted for {minutes}m ({topic_txt}). Ready to refocus?"
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "Study Buddy", "-u", "low", "-t", "7000", "Study Buddy", body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+    except Exception:
+        pass
+
+
+def cmd_run():
+    ensure_state_dir()
+    lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(lock_fd)
+        print(json.dumps({"error": "already_running"}), flush=True)
+        return 1
+
+    conn = init_db()
+    close_stale_sessions(conn)
+    cfg = load_config()
+    ollama_mgr = OllamaManager(cfg["ollama_url"], cfg["cpu_only"], cfg["auto_start_ollama"])
+
+    now_i = int(time.time())
+    cur = conn.execute("INSERT INTO sessions (started_at, date) VALUES (?, ?)", (now_i, local_date_str(now_i)))
+    conn.commit()
+    session_id = int(cur.lastrowid)
+
+    stop_event = threading.Event()
+    wake_event = threading.Event()
+    state_lock = threading.Lock()
+    db_lock = threading.Lock()
+    stdout_lock = threading.Lock()
+
+    shared = {
+        "paused": False,
+        "wayland_idle": False,
+        "mpris": None,
+        "recheck": False,
+        "state_dirty": False,
+        "active_ctx": None,
+        "active_class": None,
+        "current_sig": "",
+        "active_model": "",
+        "classifying_sig": "",
+        "consecutive_distraction_sec": 0,
+        "last_study_subject": "",
+        "last_nudge_at": 0,
+        "last_segment_id": 0,
+    }
+
+    def emit_state():
+        with state_lock:
+            cfg_now = load_config()
+            ollama_mgr.update(cfg_now["ollama_url"], cfg_now["cpu_only"], cfg_now["auto_start_ollama"])
+            ctx = shared["active_ctx"] or {}
+            cls = shared["active_class"] or {}
+            is_idle = shared["wayland_idle"] or is_screen_locked()
+            paused = shared["paused"]
+            dist_sec = shared["consecutive_distraction_sec"]
+            nudge_threshold = int(cfg_now.get("nudge_minutes", 5)) * 60
+            bucket = "idle" if is_idle else cls.get("bucket", "")
+            live = {
+                "active": True,
+                "paused": paused,
+                "idle": is_idle,
+                "bucket": bucket,
+                "subject": "" if is_idle else cls.get("subject", ""),
+                "topic": "Away" if is_idle else cls.get("topic", ""),
+                "source_type": "" if is_idle else ctx.get("source_type", ""),
+                "app_class": "" if is_idle else ctx.get("app_class", ""),
+                "title": "" if is_idle else ctx.get("clean_title", ""),
+                "channel": "" if is_idle else ctx.get("channel", ""),
+                "classifier": "idle" if is_idle else cls.get("classifier", ""),
+                "reason": "" if is_idle else cls.get("reason", ""),
+                "consecutive_distraction_sec": dist_sec,
+                "distracted_alert": (not paused and not is_idle and bucket == "distraction" and dist_sec >= nudge_threshold),
+                "active_model": shared["active_model"],
+                "segment_id": shared["last_segment_id"],
+            }
+        with db_lock:
+            snap = build_snapshot(conn, cfg_now, live=live, ollama_mgr=ollama_mgr)
+        line = json.dumps(snap, separators=(",", ":"))
+        with stdout_lock:
+            print(line, flush=True)
+
+    # Start Ollama warm-up asynchronously so UI receives active state immediately
+    def ollama_warmup():
+        ok, models = ollama_mgr.ensure_running(wait_sec=10.0)
+        if ok:
+            sel = select_model(cfg.get("model", "auto"), models)
+            if sel:
+                with state_lock:
+                    if not shared["active_model"]:
+                        shared["active_model"] = sel
+            emit_state()
+
+    if cfg.get("auto_start_ollama", True):
+        threading.Thread(target=ollama_warmup, daemon=True).start()
+
+    def handle_signal(_signum, _frame):
+        stop_event.set()
+        wake_event.set()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    def stdin_reader():
+        try:
+            for raw_line in sys.stdin:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split(" ", 1)
+                cmd = parts[0].lower()
+                arg = parts[1].strip() if len(parts) > 1 else ""
+                if cmd == "stop":
+                    stop_event.set()
+                    wake_event.set()
+                    break
+                elif cmd == "idle":
+                    val = parse_bool_str(arg)
+                    if val is not None:
+                        with state_lock:
+                            shared["wayland_idle"] = val
+                            shared["state_dirty"] = True
+                        wake_event.set()
+                elif cmd == "pause":
+                    val = parse_bool_str(arg)
+                    if val is not None:
+                        with state_lock:
+                            shared["paused"] = val
+                            shared["state_dirty"] = True
+                        wake_event.set()
+                elif cmd == "mpris":
+                    try:
+                        m = json.loads(arg) if arg else None
+                    except ValueError:
+                        m = None
+                    with state_lock:
+                        shared["mpris"] = m if isinstance(m, dict) else None
+                        shared["recheck"] = True
+                        shared["state_dirty"] = True
+                    wake_event.set()
+                elif cmd == "recheck":
+                    with state_lock:
+                        shared["recheck"] = True
+                        shared["state_dirty"] = True
+                    wake_event.set()
+                elif cmd == "refresh":
+                    emit_state()
+        except Exception:
+            pass
+        finally:
+            stop_event.set()
+            wake_event.set()
+
+    threading.Thread(target=stdin_reader, daemon=True).start()
+
+    def run_classify_worker(ctx, sig, cfg_snap):
+        worker_conn = init_db()
+        try:
+            res, model = classify_context(worker_conn, ctx, cfg_snap, ollama_mgr, allow_capture=True)
+        except Exception:
+            res, model = classify_heuristic(ctx), ""
+        finally:
+            worker_conn.close()
+        with db_lock:
+            upgrade_provisional_segments(conn, session_id, ctx, res, int(time.time()), int(cfg_snap.get("poll_seconds", 10)))
+        with state_lock:
+            if not shared["current_sig"] or shared["current_sig"] == sig:
+                shared["active_ctx"] = ctx
+                shared["active_class"] = res
+                if res.get("bucket") != "distraction":
+                    shared["consecutive_distraction_sec"] = 0
+                if res.get("bucket") == "study" and res.get("subject"):
+                    shared["last_study_subject"] = res["subject"]
+            if model:
+                shared["active_model"] = model
+            if shared["classifying_sig"] == sig:
+                shared["classifying_sig"] = ""
+        emit_state()
+
+    classify_thread = None
+    last_tick = time.monotonic()
+    last_sig = ""
+    last_classify_at = 0.0
+    sticky_channels = {}
+
+    def resolve_ctx(win, mpris_info):
+        ctx = build_context(win, mpris_info)
+        if ctx["source_type"] == "youtube" and clean_youtube_title(ctx["clean_title"]).lower() not in ("", "youtube", "home"):
+            k = (ctx["app_class"], ctx["clean_title"])
+            if ctx["channel"]:
+                sticky_channels[k] = ctx["channel"]
+            elif k in sticky_channels:
+                ctx["channel"] = sticky_channels[k]
+        return ctx
+
+    def seed_context(ctx, sig):
+        if ctx["clean_title"] or ctx["app_class"]:
+            provisional = bool(ollama_mgr.online or cfg.get("auto_start_ollama", True))
+            with db_lock:
+                seed = match_user_rule(conn, ctx) or lookup_cache(conn, ctx) or classify_heuristic(ctx, provisional=provisional)
+        else:
+            seed = None
+        with state_lock:
+            shared["active_ctx"] = ctx
+            shared["active_class"] = seed
+            shared["current_sig"] = sig
+            if seed and seed.get("bucket") == "study" and seed.get("subject"):
+                shared["last_study_subject"] = seed["subject"]
+        return seed
+
+    # Immediate initial active window inspection & async classification on startup
+    init_win = get_active_window()
+    init_ctx = resolve_ctx(init_win, None)
+    init_sig = f"{init_ctx['app_class']}|{init_ctx['clean_title']}|{init_ctx['channel']}"
+    seed_context(init_ctx, init_sig)
+    if init_ctx["clean_title"] or init_ctx["app_class"]:
+        last_sig = init_sig
+        last_classify_at = time.monotonic()
+        with state_lock:
+            shared["classifying_sig"] = init_sig
+        classify_thread = threading.Thread(
+            target=run_classify_worker,
+            args=(init_ctx, init_sig, dict(cfg)),
+            daemon=True,
+        )
+        classify_thread.start()
+
+    emit_state()
+
+    try:
+        while not stop_event.is_set():
+            wake_event.clear()
+            cfg = load_config()
+            ollama_mgr.update(cfg["ollama_url"], cfg["cpu_only"], cfg["auto_start_ollama"])
+            poll_sec = int(cfg.get("poll_seconds", 10))
+            now_mono = time.monotonic()
+            now_wall = int(time.time())
+            delta = now_mono - last_tick
+
+            with state_lock:
+                paused = shared["paused"]
+                mpris_info = shared["mpris"]
+                force_recheck = shared["recheck"]
+                dirty = shared["state_dirty"]
+                shared["state_dirty"] = False
+                is_idle = shared["wayland_idle"] or is_screen_locked()
+
+            if paused:
+                last_tick = now_mono
+                if dirty:
+                    emit_state()
+                wake_event.wait(timeout=1.0)
+                continue
+
+            did_work = dirty
+            cur_ctx = None
+            cur_sig = last_sig
+
+            if delta >= 1.0:
+                last_tick = now_mono
+                did_work = True
+                if is_idle:
+                    with db_lock:
+                        seg_id = record_tick(
+                            conn,
+                            session_id,
+                            now_wall,
+                            delta,
+                            {"bucket": "idle", "subject": "", "topic": "Away", "classifier": "idle", "reason": "Idle"},
+                            {},
+                            poll_sec,
+                        )
+                    with state_lock:
+                        if seg_id:
+                            shared["last_segment_id"] = seg_id
+                else:
+                    # Attribute elapsed delta to the previous active window first
+                    with state_lock:
+                        prev_cls = shared["active_class"]
+                        prev_ctx = shared["active_ctx"]
+
+                    if prev_cls is not None and prev_ctx is not None and (prev_ctx.get("clean_title") or prev_ctx.get("app_class")):
+                        with db_lock:
+                            seg_id = record_tick(conn, session_id, now_wall, delta, prev_cls, prev_ctx, poll_sec)
+                        with state_lock:
+                            if seg_id:
+                                shared["last_segment_id"] = seg_id
+                            if prev_cls["bucket"] == "distraction":
+                                shared["consecutive_distraction_sec"] += int(round(delta))
+                            elif prev_cls["bucket"] != "pending":
+                                shared["consecutive_distraction_sec"] = 0
+                                if prev_cls["bucket"] == "study" and prev_cls.get("subject"):
+                                    shared["last_study_subject"] = prev_cls["subject"]
+
+                            nudge_enabled = bool(cfg.get("nudge_enabled", True))
+                            nudge_sec = int(cfg.get("nudge_minutes", 5)) * 60
+                            if (
+                                nudge_enabled
+                                and prev_cls["bucket"] == "distraction"
+                                and shared["consecutive_distraction_sec"] >= nudge_sec
+                                and (now_wall - shared["last_nudge_at"]) >= nudge_sec
+                            ):
+                                shared["last_nudge_at"] = now_wall
+                                send_nudge(int(round(shared["consecutive_distraction_sec"] / 60.0)), prev_cls.get("topic", ""), shared["last_study_subject"])
+
+                    # Inspect current active window and transition immediately on change
+                    win = get_active_window()
+                    cur_ctx = resolve_ctx(win, mpris_info)
+                    cur_sig = f"{cur_ctx['app_class']}|{cur_ctx['clean_title']}|{cur_ctx['channel']}"
+                    if cur_sig != last_sig or prev_cls is None:
+                        seed_context(cur_ctx, cur_sig)
+                        force_recheck = True
+
+            if not is_idle:
+                if cur_ctx is None and force_recheck:
+                    win = get_active_window()
+                    cur_ctx = resolve_ctx(win, mpris_info)
+                    cur_sig = f"{cur_ctx['app_class']}|{cur_ctx['clean_title']}|{cur_ctx['channel']}"
+                    seed_context(cur_ctx, cur_sig)
+
+                need_classify = force_recheck or (cur_sig != last_sig) or ((now_mono - last_classify_at) >= max(30, poll_sec * 3))
+                if need_classify:
+                    if cur_ctx is None:
+                        win = get_active_window()
+                        cur_ctx = resolve_ctx(win, mpris_info)
+                        cur_sig = f"{cur_ctx['app_class']}|{cur_ctx['clean_title']}|{cur_ctx['channel']}"
+                    if cur_ctx["clean_title"] or cur_ctx["app_class"]:
+                        if classify_thread is None or not classify_thread.is_alive():
+                            last_sig = cur_sig
+                            last_classify_at = now_mono
+                            with state_lock:
+                                shared["recheck"] = False
+                                shared["current_sig"] = cur_sig
+                                shared["classifying_sig"] = cur_sig
+                            classify_thread = threading.Thread(
+                                target=run_classify_worker,
+                                args=(cur_ctx, cur_sig, dict(cfg)),
+                                daemon=True,
+                            )
+                            classify_thread.start()
+                    else:
+                        last_sig = cur_sig
+                        with state_lock:
+                            shared["recheck"] = False
+
+            if did_work:
+                emit_state()
+
+            wake_event.wait(timeout=float(poll_sec))
+    finally:
+        end_wall = int(time.time())
+        with db_lock:
+            conn.execute("UPDATE sessions SET ended_at = ? WHERE id = ?", (end_wall, session_id))
+            conn.commit()
+            conn.close()
+        ollama_mgr.stop_owned()
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        except OSError:
+            pass
+    return 0
+
+
+# ---------------------------------------------------------------- CLI entrypoint
+def cmd_probe():
+    cfg = load_config()
+    caps = get_capabilities(cfg)
+    for k in ("hyprctl", "grim", "tesseract", "ollama_bin", "ollama_up", "wl_copy", "notify_send", "pil"):
+        print(f"{k}\t{'ok' if caps[k] else 'missing'}")
+    print(f"active_model\t{caps['active_model'] or 'none'}")
+    print(f"models\t{','.join(caps['models']) if caps['models'] else 'none'}")
+    return 0
+
+
+def cmd_status(args):
+    date_s = args[0] if args else None
+    cfg = load_config()
+    conn = init_db()
+    try:
+        close_stale_sessions(conn)
+        snap = build_snapshot(conn, cfg, date_s=date_s)
+        print(json.dumps(snap, separators=(",", ":")))
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_config():
+    print(json.dumps(load_config(), separators=(",", ":")))
+    return 0
+
+
+def cmd_set(args):
+    if len(args) != 2:
+        print("usage: studyctl set KEY VALUE", file=sys.stderr)
+        return 2
+    key, raw_val = args
+    cfg = load_config()
+    if key in INT_BOUNDS:
+        try:
+            cfg[key] = int(round(float(raw_val)))
+        except ValueError:
+            print(f"invalid integer for {key}: {raw_val}", file=sys.stderr)
+            return 2
+    elif key in BOOL_KEYS:
+        b = parse_bool_str(raw_val)
+        if b is None:
+            print(f"invalid bool for {key}: {raw_val}", file=sys.stderr)
+            return 2
+        cfg[key] = b
+    elif key == "model":
+        m = raw_val.strip()[:64]
+        if m != "auto" and not re.match(r"^[A-Za-z0-9._:/-]+$", m):
+            print(f"invalid model name: {raw_val}", file=sys.stderr)
+            return 2
+        cfg["model"] = m
+    elif key == "ollama_url":
+        u = validate_localhost_url(raw_val)
+        if not u:
+            print("ollama_url must be http://127.0.0.1:<port> or http://localhost:<port>", file=sys.stderr)
+            return 2
+        cfg["ollama_url"] = u
+    else:
+        print(f"unknown config key: {key}", file=sys.stderr)
+        return 2
+    saved = save_config(cfg)
+    print(json.dumps(saved, separators=(",", ":")))
+    return 0
+
+
+def cmd_classify_once(args):
+    allow_capture = "--no-capture" not in args
+    cfg = load_config()
+    conn = init_db()
+    try:
+        win = get_active_window()
+        ctx = build_context(win)
+        mgr = OllamaManager(cfg["ollama_url"], cfg["cpu_only"], auto_start=False)
+        res, model = classify_context(conn, ctx, cfg, mgr, allow_capture=allow_capture)
+        print(json.dumps({"context": ctx, "classification": res, "model": model}, separators=(",", ":")))
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_retag(args):
+    if len(args) < 4:
+        print("usage: studyctl retag SEGMENT_ID BUCKET SUBJECT TOPIC [REMEMBER_TYPE REMEMBER_PATTERN]", file=sys.stderr)
+        return 2
+    seg_id = int(args[0])
+    bucket, subject, topic = args[1], args[2], args[3]
+    rem_type = args[4] if len(args) >= 5 else ""
+    rem_pat = args[5] if len(args) >= 6 else ""
+    cfg = load_config()
+    conn = init_db()
+    try:
+        date_s = apply_retag(conn, seg_id, bucket, subject, topic, rem_type, rem_pat)
+        snap = build_snapshot(conn, cfg, date_s=date_s)
+        print(json.dumps(snap, separators=(",", ":")))
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_retag_live(args):
+    if len(args) < 6:
+        print("usage: studyctl retag-live BUCKET SUBJECT TOPIC APP_CLASS TITLE CHANNEL [REMEMBER_TYPE REMEMBER_PATTERN]", file=sys.stderr)
+        return 2
+    bucket, subject, topic, app_class, title, channel = args[:6]
+    rem_type = args[6] if len(args) >= 7 else ""
+    rem_pat = args[7] if len(args) >= 8 else ""
+    cfg = load_config()
+    conn = init_db()
+    try:
+        date_s = apply_retag_live(conn, bucket, subject, topic, app_class, title, channel, rem_type, rem_pat)
+        snap = build_snapshot(conn, cfg, date_s=date_s)
+        print(json.dumps(snap, separators=(",", ":")))
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_delete_rule(args):
+    if len(args) != 1:
+        print("usage: studyctl delete-rule RULE_ID", file=sys.stderr)
+        return 2
+    rule_id = int(args[0])
+    cfg = load_config()
+    conn = init_db()
+    try:
+        conn.execute("DELETE FROM rules WHERE id = ?", (rule_id,))
+        conn.commit()
+        snap = build_snapshot(conn, cfg)
+        print(json.dumps(snap, separators=(",", ":")))
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_export(args):
+    copy = "--copy" in args
+    pos = [a for a in args if a != "--copy"]
+    date_s = pos[0] if pos else None
+    cfg = load_config()
+    conn = init_db()
+    try:
+        res = export_summary(conn, cfg, date_s=date_s, copy=copy)
+        print(json.dumps(res, separators=(",", ":")))
+    finally:
+        conn.close()
+    return 0
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        return cmd_status([])
+    cmd, rest = args[0], args[1:]
+    try:
+        if cmd == "run":
+            return cmd_run()
+        if cmd == "status":
+            return cmd_status(rest)
+        if cmd == "probe":
+            return cmd_probe()
+        if cmd == "config":
+            return cmd_config()
+        if cmd == "set":
+            return cmd_set(rest)
+        if cmd == "classify-once":
+            return cmd_classify_once(rest)
+        if cmd == "retag":
+            return cmd_retag(rest)
+        if cmd == "retag-live":
+            return cmd_retag_live(rest)
+        if cmd == "delete-rule":
+            return cmd_delete_rule(rest)
+        if cmd == "export":
+            return cmd_export(rest)
+        print(f"unknown command: {cmd}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -40,3 +40,12 @@ polkit                    | policykit-1                  # one password prompt f
 
 ## Bar Pet
 # nothing extra
+
+## Study Buddy
+grim                      | grim               # ephemeral in-memory window capture (never written to disk)
+tesseract                 | tesseract-ocr      # local CPU OCR
+tesseract-data-eng        | tesseract-ocr-eng  # English OCR model
+wl-clipboard              | wl-clipboard       # copy daily Markdown summary (`wl-copy`)
+libnotify                 | libnotify-bin      # distraction nudges (`notify-send`)
+python-pillow             | python3-pil        # optional: image resize & JPEG vision fallback
+# ollama (optional, recommended): local LLM classification (`ollama pull gemma3:4b`)

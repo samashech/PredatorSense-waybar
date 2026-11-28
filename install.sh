@@ -5,7 +5,7 @@
 #   ./install.sh fans pet        install only the ones you name
 #   ./install.sh --list          show the component names
 #
-# Components: fans keyboard nowbar tasks cleaner pet
+# Components: fans keyboard nowbar tasks cleaner pet study
 # (Mechanical key sounds are part of "keyboard".)
 #
 # This script never uses sudo. Drivers, groups and udev rules are covered in agent.md.
@@ -24,6 +24,7 @@ COMPONENTS=(
   "pet      samashech.pet         --section left --after omarchy.workspaces"
   "cleaner  samashech.cleaner     --section right"
   "tasks    samashech.tasks       --section right"
+  "study    samashech.study       --section right"
 )
 
 die() { echo "install.sh: $*" >&2; exit 1; }
@@ -95,4 +96,5 @@ Still to do by hand (agent.md explains each one):
             for the typing ripple and key sounds
   nowbar    Spotify queue: create a Spotify app, then `nowq setup <client-id>` and `nowq login`
   cleaner   pacman-contrib (for paccache) for the "old package versions" item
+  study     grim, tesseract (+ tesseract-data-eng), and optional ollama (e.g. ollama pull gemma3:4b)
 EOF
