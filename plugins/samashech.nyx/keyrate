@@ -1,0 +1,101 @@
+#!/usr/bin/python3
+"""keyrate: privacy-safe typing rate counter for Nyx/Casse.
+
+Opens the built-in laptop keyboard read-only and prints "<keys>\\t<backspaces>"
+once per second while typing. Key codes are never stored, logged, or emitted:
+only the total key-down count and backspace (code 14) count leave the loop.
+"""
+import ctypes
+import os
+import select
+import signal
+import struct
+import sys
+import time
+
+KEYBOARD_NAME = "AT Translated Set 2 keyboard"
+EVENT = struct.Struct("llHHi")
+EV_KEY = 1
+KEY_BACKSPACE = 14
+
+
+def die_with_parent():
+    try:
+        ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def find_keyboard():
+    try:
+        with open("/proc/bus/input/devices") as f:
+            blocks = f.read(1 << 20).split("\n\n")
+    except OSError:
+        return None
+    for b in blocks:
+        if 'N: Name="%s"' % KEYBOARD_NAME not in b:
+            continue
+        for line in b.splitlines():
+            if line.startswith("H: Handlers="):
+                for h in line.split("=", 1)[1].split():
+                    if h.startswith("event") and h[5:].isdigit():
+                        return "/dev/input/" + h
+    return None
+
+
+def open_keyboard():
+    p = find_keyboard()
+    if not p:
+        return None
+    try:
+        return os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+
+
+def main():
+    die_with_parent()
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    fd = None
+    last_zero = False
+    while True:
+        if fd is None:
+            fd = open_keyboard()
+            if fd is None:
+                time.sleep(5.0)
+                continue
+        t_end = time.monotonic() + 1.0
+        keys = 0
+        bs = 0
+        while True:
+            rem = t_end - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                r, _, _ = select.select([fd], [], [], rem)
+            except OSError:
+                break
+            if not r:
+                break
+            try:
+                data = os.read(fd, EVENT.size * 64)
+            except BlockingIOError:
+                continue
+            except OSError:
+                os.close(fd)
+                fd = None
+                break
+            for off in range(0, len(data) - EVENT.size + 1, EVENT.size):
+                _, _, etype, code, value = EVENT.unpack_from(data, off)
+                if etype == EV_KEY and value == 1:
+                    keys += 1
+                    if code == KEY_BACKSPACE:
+                        bs += 1
+        if keys > 0 or not last_zero:
+            sys.stdout.write("%d\t%d\n" % (keys, bs))
+            sys.stdout.flush()
+            last_zero = (keys == 0)
+
+
+if __name__ == "__main__":
+    main()

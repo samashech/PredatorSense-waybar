@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "samashech.nyx",
+  "name": "Nyx",
+  "version": "1.0.0",
+  "author": "samashech",
+  "description": "A shamelessly horny, flirty character in the bar: her face reacts to your music, CPU heat, idle and battery, and she roams your desktop begging for attention",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Nyx",
+    "description": "A bar character who reacts to your machine",
+    "category": "Fun",
+    "allowMultiple": false,
+    "defaultSection": "left"
+  }
+}

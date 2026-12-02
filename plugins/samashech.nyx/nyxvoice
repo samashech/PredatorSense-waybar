@@ -1,0 +1,940 @@
+#!/usr/bin/python3 -I
+"""Kokoro-82M character voice engine & local UNIX daemon for samashech.nyx.
+
+Gives each of the 7 characters a distinct Kokoro speaker + rubberband formant-
+preserving pitch/EQ profile, clause-streaming synthesis, background cache
+pre-warming, conversational queueing, and low-latency PipeWire playback.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+
+VENV_PYTHON = "/home/samashech/Documents/hyprash/.venv/bin/python"
+I18N_PATH = Path(__file__).resolve().parent / "i18n" / "en.json"
+KOKORO_DIR = Path("/home/samashech/Documents/hyprash/models/kokoro")
+MODEL_PATH = next(
+    (KOKORO_DIR / name for name in ("kokoro-v1.0.onnx", "kokoro-v1.0.int8.onnx") if (KOKORO_DIR / name).exists()),
+    KOKORO_DIR / "kokoro-v1.0.onnx",
+)
+VOICES_PATH = KOKORO_DIR / "voices-v1.0.bin"
+
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/omarchy-nyx-{os.getuid()}")
+SOCK_PATH = RUNTIME_DIR / "omarchy-nyx-voice.sock"
+PID_PATH = RUNTIME_DIR / "omarchy-nyx-voice.pid"
+CACHE_DIR = Path.home() / ".cache" / "omarchy-nyx-voice"
+CACHE_VERSION = "v3"
+MAX_CACHE_FILES = 1800
+IDLE_TIMEOUT_SECS = 900
+
+
+# 7 maximally separated Kokoro base speakers + rubberband pitch & EQ shaping
+PROFILES = {
+    "nyx": {
+        "voice": "af_bella",
+        "lang": "en-us",
+        "pitch_st": 0.6,
+        "eq": "treble=g=2.0:f=4200",
+        "speed": 1.08,
+        "sentence_pause": 0.15,
+        "clause_pause": 0.06,
+        "volume": "0.92",
+    },
+    "casse": {
+        "voice": "bf_isabella",
+        "lang": "en-gb",
+        "pitch_st": 0.9,
+        "eq": "bass=g=2.5:f=200",
+        "speed": 0.96,
+        "sentence_pause": 0.25,
+        "clause_pause": 0.10,
+        "volume": "0.90",
+    },
+    "vesper": {
+        "voice": "bf_lily",
+        "lang": "en-gb",
+        "pitch_st": -2.4,
+        "eq": "bass=g=3.5:f=180",
+        "speed": 0.93,
+        "sentence_pause": 0.28,
+        "clause_pause": 0.12,
+        "volume": "0.92",
+    },
+    "momo": {
+        "voice": "jf_alpha",
+        "lang": "en-us",
+        "pitch_st": 0.6,
+        "eq": "treble=g=2.5:f=5000",
+        "speed": 1.08,
+        "sentence_pause": 0.13,
+        "clause_pause": 0.05,
+        "volume": "0.88",
+    },
+    "sera": {
+        "voice": "af_jessica",
+        "lang": "en-us",
+        "pitch_st": 1.8,
+        "eq": "treble=g=2.0:f=3600",
+        "speed": 1.12,
+        "sentence_pause": 0.14,
+        "clause_pause": 0.05,
+        "volume": "0.90",
+    },
+    "roxy": {
+        "voice": "af_alloy",
+        "lang": "en-us",
+        "pitch_st": -0.8,
+        "eq": "treble=g=3.5:f=3800",
+        "speed": 1.14,
+        "sentence_pause": 0.11,
+        "clause_pause": 0.04,
+        "volume": "0.94",
+    },
+    "lilith": {
+        "voice": "af_nicole",
+        "lang": "en-us",
+        "pitch_st": 0.0,
+        "eq": "highpass=f=95,treble=g=2.5:f=6500",
+        "speed": 1.12,
+        "sentence_pause": 0.24,
+        "clause_pause": 0.10,
+        "volume": "0.92",
+    },
+}
+
+ACRONYMS = {
+    "HR", "CPU", "GPU", "VIP", "PR", "BPM", "DJ", "OK", "ID", "UI", "AI", "OS", "AM", "PM",
+    "Arch", "US",
+}
+
+STRETCHED_WORDS = [
+    (re.compile(r"\bY[Oo]{2,}\b"), "Yo"),
+    (re.compile(r"\bW[Oo]{3,}(?:[Aa]+[Hh]*)?\b"), "Whoa"),
+    (re.compile(r"\bY[Ee]{2,}T\b"), "Yeet"),
+    (re.compile(r"\by[Ee]{2,}t\b"), "yeet"),
+    (re.compile(r"\bN[Yy][Aa]{2,}[Hh]*\b", re.I), "Nyah"),
+    (re.compile(r"\bK[Yy][Aa]{2,}\b", re.I), "Kyaa"),
+    (re.compile(r"\bM[Ww][Aa]{1,}[Hh]+\b", re.I), "Mwah"),
+    (re.compile(r"\bP[Uu][Rr]{2,}\b", re.I), "Purr"),
+    (re.compile(r"\bA?[Hh][Aa][Hh][Aa]+\b"), "Haha"),
+    (re.compile(r"\b[Ee][Hh][Ee][Hh]+\b"), "Hehe"),
+    (re.compile(r"\b[Mm]{3,}[Hh]*\b"), "Mmm"),
+    (re.compile(r"\b[Ww][Hh][Ee]{3,}\b", re.I), "Whee"),
+    (re.compile(r"\bfkn\b", re.I), "fucking"),
+]
+
+
+def normalize_for_speech(text: str) -> str:
+    """Turn stylized chat/emoticon bubbles into natural, fluid spoken English."""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+
+    # Strip markup/symbols that break phonemizer cadence
+    s = re.sub(r"[♥♡★☆♦♠♣•]+", " ", s)
+    s = s.replace("“", "").replace("”", "").replace('"', "")
+    s = s.replace("…", "...")
+
+    # Soft tilde endings -> gentle pause/comma instead of dropped token
+    s = re.sub(r"~+([!?.,]+)", r"\1", s)
+    s = re.sub(r"(\w)~+", r"\1,", s)
+    s = s.replace("~", " ")
+
+    # Em-dashes/en-dashes -> natural breath pauses instead of gluing adjacent words
+    s = re.sub(r"\s*[—–]+\s*", ", ", s)
+    s = re.sub(r"\s+--+\s+", ", ", s)
+
+    # Units, fractions, times, hashtags
+    s = re.sub(r"(\d+)\s*°\s*C\b", r"\1 degrees", s, flags=re.I)
+    s = re.sub(r"°\s*C\b", " degrees", s, flags=re.I)
+    s = s.replace("°", " degrees")
+    s = re.sub(r"\b(\d+)\s*/\s*(\d+)\b", r"\1 out of \2", s)
+    s = re.sub(r"(\d+)\s*%", r"\1 percent", s)
+    s = re.sub(r"#(\d+)\b", r"number \1", s)
+    s = re.sub(r"\b(\d{1,2})(AM|PM)\b", lambda m: f"{m.group(1)} {' '.join(m.group(2))}", s)
+
+    for pat, repl in STRETCHED_WORDS:
+        s = pat.sub(repl, s)
+
+    # De-shout ALL-CAPS words (>=2 letters) unless true acronyms so espeak never spells them
+    def _unshout(match: re.Match[str]) -> str:
+        w = match.group(0)
+        if w in ACRONYMS:
+            return w
+        return w.capitalize() if match.start() == 0 else w.lower()
+
+    s = re.sub(r"\b[A-Z]{2,}(?:'[A-Z]+)?\b", _unshout, s)
+
+    # Collapse exaggerated punctuation while preserving emphatic pauses
+    s = re.sub(r"[!?]{2,}", lambda m: "?" if "?" in m.group(0) else "!", s)
+    s = re.sub(r"\.{4,}", "...", s)
+    s = re.sub(r"\s*,\s*,+", ",", s)
+    s = re.sub(r"\s+", " ", s).strip(" ,")
+    return s
+
+
+def compute_prosody(character: str, act: str, spoken_text: str) -> tuple[float, float, float]:
+    """Adjust speed and pauses dynamically by pose/mood & punctuation for fluid delivery."""
+    p = PROFILES.get(character, PROFILES["nyx"])
+    speed = p["speed"]
+    spause = p["sentence_pause"]
+    cpause = p["clause_pause"]
+
+    a = (act or "").lower()
+    if a in ("late", "pointclock", "sleep", "sitsleep", "sleeping", "kiss", "peek"):
+        speed *= 0.94
+        spause += 0.05
+    elif a in ("scream", "throw", "wall", "ceiling", "dodge", "dizzy"):
+        speed *= 1.07
+        spause = max(0.09, spause - 0.03)
+    elif a in ("hot", "laugh", "spank", "vibing", "dance"):
+        speed *= 1.03
+
+    if spoken_text.endswith("..."):
+        speed *= 0.96
+        spause += 0.07
+    elif spoken_text.endswith("!"):
+        speed *= 1.02
+
+    return round(max(0.82, min(1.26, speed)), 3), spause, cpause
+
+
+SAMPLE_RATE = 24000
+CACHE_NAME_RE = re.compile(r"^[a-z]+-[0-9a-f]{16}-[0-9a-f]{8}$")
+CHUNK_RE = re.compile(r".+?(?:\.\.\.|[.!?;:,—](?=\s)|$)\s*")
+SENTENCE_END_RE = re.compile(r"(\.\.\.|[.!?])$")
+
+
+def text_key(character: str, spoken: str) -> str:
+    return hashlib.sha1(f"{CACHE_VERSION}|{character}|{spoken}".encode("utf-8")).hexdigest()[:16]
+
+
+def cache_path(character: str, spoken: str, prosody: tuple[float, float, float]) -> Path:
+    speed, spause, cpause = prosody
+    pkey = hashlib.sha1(f"{speed:.3f}|{spause:.2f}|{cpause:.2f}".encode()).hexdigest()[:8]
+    return CACHE_DIR / f"{character}-{text_key(character, spoken)}-{pkey}.wav"
+
+
+def find_cached(character: str, spoken: str, prosody: tuple[float, float, float]) -> Path | None:
+    """Exact prosody match first, else any cached take of the same line (pose speed drift is <7%)."""
+    exact = cache_path(character, spoken, prosody)
+    if exact.exists():
+        return exact
+    return next(CACHE_DIR.glob(f"{character}-{text_key(character, spoken)}-*.wav"), None)
+
+
+def split_chunks(spoken: str) -> list[str]:
+    """Short first clause for fast first audio, then sentence-sized chunks for natural prosody."""
+    if len(spoken.split()) < 6:
+        return [spoken]
+    segs = [m.group(0).strip() for m in CHUNK_RE.finditer(spoken) if m.group(0).strip()]
+    chunks: list[str] = []
+    cur = ""
+    for seg in segs:
+        cur = f"{cur} {seg}".strip()
+        words = len(cur.split())
+        if not chunks:
+            # First chunk: flush at the first boundary once we have 2+ words
+            if words >= 2:
+                chunks.append(cur)
+                cur = ""
+        elif SENTENCE_END_RE.search(cur) and words >= 3:
+            chunks.append(cur)
+            cur = ""
+    if cur:
+        if chunks and len(cur.split()) < 3:
+            chunks[-1] = f"{chunks[-1]} {cur}"
+        else:
+            chunks.append(cur)
+    return chunks or [spoken]
+
+
+def static_lines(character: str) -> list[str]:
+    """Every placeholder-free spoken line for a character from i18n (for cache pre-warming)."""
+    try:
+        data = json.loads(I18N_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for k, raw in data.items():
+        if not isinstance(raw, str) or "%" in raw:
+            continue
+        head, _, sub = k.partition(".")
+        if character == "nyx":
+            if head not in ("line", "mood", "roam"):
+                continue
+            sub = k
+        elif head != character:
+            continue
+        if sub.endswith(("toggle", "hint", "label")):
+            continue
+        spoken = normalize_for_speech(raw)
+        if spoken and re.search(r"[A-Za-z0-9]", spoken) and spoken not in seen:
+            seen.add(spoken)
+            out.append(spoken)
+    return out
+
+
+def write_wav(path: Path, pcm: bytes) -> None:
+    import wave
+
+    tmp = path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}.wav")
+    with wave.open(str(tmp), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SAMPLE_RATE)
+        w.writeframes(pcm)
+    tmp.replace(path)
+
+
+def prune_cache() -> None:
+    try:
+        files = sorted(CACHE_DIR.glob("*.wav"), key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return
+    stale = [p for p in files if not CACHE_NAME_RE.match(p.stem)]
+    fresh = [p for p in files if CACHE_NAME_RE.match(p.stem)]
+    stale += fresh[: max(0, len(fresh) - MAX_CACHE_FILES)]
+    for p in stale:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+class FxPool:
+    """Pre-spawned ffmpeg rubberband/EQ processes per character (saves ~100ms spawn per chunk)."""
+
+    def __init__(self) -> None:
+        self.ffmpeg = shutil.which("ffmpeg")
+        self.lock = threading.Lock()
+        self.spare: dict[str, subprocess.Popen] = {}
+
+    @staticmethod
+    def _filters(ch: str) -> str:
+        cfg = PROFILES[ch]
+        filters = []
+        pitch_st = float(cfg.get("pitch_st", 0.0))
+        if abs(pitch_st) >= 0.05:
+            ratio = 2.0 ** (pitch_st / 12.0)
+            filters.append(
+                f"rubberband=pitch={ratio:.5f}:formant=preserved:pitchq=quality:transients=smooth:smoothing=on"
+            )
+        if cfg.get("eq"):
+            filters.append(cfg["eq"])
+        return ",".join(filters)
+
+    def _spawn(self, ch: str) -> subprocess.Popen | None:
+        af = self._filters(ch)
+        if not af or not self.ffmpeg:
+            return None
+        sr = str(SAMPLE_RATE)
+        return subprocess.Popen(
+            [self.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+             "-f", "f32le", "-ar", sr, "-ac", "1", "-i", "pipe:0",
+             "-af", af, "-f", "s16le", "-ar", sr, "-ac", "1", "pipe:1"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def prime(self, ch: str) -> None:
+        with self.lock:
+            cur = self.spare.get(ch)
+            if cur is not None and cur.poll() is None:
+                return
+        proc = self._spawn(ch)
+        if proc is None:
+            return
+        with self.lock:
+            old = self.spare.get(ch)
+            if old is not None and old.poll() is None:
+                proc.kill()
+            else:
+                self.spare[ch] = proc
+
+    def process(self, ch: str, samples) -> bytes:
+        import numpy as np
+
+        fallback = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+        with self.lock:
+            proc = self.spare.pop(ch, None)
+        if proc is None or proc.poll() is not None:
+            proc = self._spawn(ch)
+        if proc is None:
+            return fallback
+        threading.Thread(target=self.prime, args=(ch,), daemon=True).start()
+        try:
+            out, _ = proc.communicate(samples.astype(np.float32).tobytes(), timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            proc.kill()
+            return fallback
+        if proc.returncode != 0 or not out:
+            return fallback
+        return out[: len(out) - (len(out) % 2)]
+
+    def close(self) -> None:
+        with self.lock:
+            procs = list(self.spare.values())
+            self.spare.clear()
+        for p in procs:
+            try:
+                p.kill()
+            except OSError:
+                pass
+
+
+class Renderer:
+    """Kokoro synthesis + leveling + per-character pitch/EQ into int16 PCM."""
+
+    def __init__(self, threads: int) -> None:
+        from kokoro_onnx import Kokoro
+        import numpy as np
+        import onnxruntime as ort
+
+        self.np = np
+        so = ort.SessionOptions()
+        # Hybrid Intel P/E cores hit severe contention above 8 intra-op threads
+        so.intra_op_num_threads = threads
+        so.inter_op_num_threads = 1
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess = ort.InferenceSession(str(MODEL_PATH), sess_options=so, providers=["CPUExecutionProvider"])
+        self.kokoro = Kokoro.from_session(sess, str(VOICES_PATH))
+        self.styles = {name: self.kokoro.get_voice_style(cfg["voice"]) for name, cfg in PROFILES.items()}
+        self.fx = FxPool()
+        # Warm ONNX runtime once so the first real line isn't paying graph init
+        self.kokoro.create("Ready.", voice=self.styles["nyx"], speed=1.0, lang="en-us")
+
+    def render(self, ch: str, text: str, prosody: tuple[float, float, float]) -> bytes:
+        np = self.np
+        speed, spause, cpause = prosody
+        samples, rate = self.kokoro.create(
+            text,
+            voice=self.styles[ch],
+            speed=speed,
+            lang=PROFILES[ch]["lang"],
+            trim=True,
+            sentence_pause=spause,
+            clause_pause=cpause,
+        )
+        samples = np.asarray(samples, dtype=np.float32)
+        if rate != SAMPLE_RATE or not len(samples):
+            return b""
+        # Gentle RMS leveling so softer/whispery voices match energy with fuller voices
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        if rms > 0.005:
+            samples = samples * np.float32(min(2.2, max(0.75, 0.11 / rms)))
+        peak = float(np.max(np.abs(samples)))
+        if peak > 0.92:
+            samples = samples * np.float32(0.88 / peak)
+        # 8ms fade-in/out to prevent clicks at chunk boundaries
+        fade = min(int(rate * 0.008), len(samples) // 4)
+        if fade > 1:
+            ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+            samples = samples.copy()
+            samples[:fade] *= ramp
+            samples[-fade:] *= ramp[::-1]
+        return self.fx.process(ch, samples)
+
+
+def silence(secs: float) -> bytes:
+    return b"\x00\x00" * max(0, int(SAMPLE_RATE * secs))
+
+
+class Utterance:
+    def __init__(self, character: str, gen: int) -> None:
+        import queue
+
+        self.character = character
+        self.gen = gen
+        self.wav: Path | None = None  # cache hit: play file directly
+        self.chunks: "queue.Queue[bytes | None]" = queue.Queue()
+
+
+class VoiceDaemon:
+    def __init__(self) -> None:
+        self.player_bin = shutil.which("pw-play") or shutil.which("paplay") or shutil.which("aplay")
+        self.is_pw = bool(self.player_bin and Path(self.player_bin).name == "pw-play")
+
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.queue: deque[dict] = deque()  # requests awaiting synthesis
+        self.play_queue: deque[Utterance] = deque()  # utterances awaiting playback
+        self.generation = 0
+        self.player_proc: subprocess.Popen | None = None
+        self.last_activity = time.monotonic()
+        self.running = True
+        self.synth_busy = False
+
+        self.prewarm_proc: subprocess.Popen | None = None
+        self.prewarm_pending: list[str] = []
+        self.prewarm_paused = False
+
+        self.renderer: Renderer | None = None
+        self.model_ready = threading.Event()
+
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        # Socket comes up instantly; model loads in background so cached lines play right away
+        threading.Thread(target=self._load_model, daemon=True).start()
+        threading.Thread(target=self._synth_worker, daemon=True).start()
+        threading.Thread(target=self._play_worker, daemon=True).start()
+        threading.Thread(target=prune_cache, daemon=True).start()
+
+    def _load_model(self) -> None:
+        try:
+            self.renderer = Renderer(threads=min(8, os.cpu_count() or 8))
+            for ch in PROFILES:
+                self.renderer.fx.prime(ch)
+        finally:
+            self.model_ready.set()
+
+    # ---- control ----
+    def stop_audio(self) -> None:
+        with self.lock:
+            self.generation += 1
+            self.queue.clear()
+            self.play_queue.clear()
+            proc = self.player_proc
+            self.player_proc = None
+            self.cond.notify_all()
+        self._kill(proc)
+
+    @staticmethod
+    def _kill(proc: subprocess.Popen | None) -> None:
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def enqueue(self, req: dict) -> None:
+        character = req.get("character", "nyx")
+        if character not in PROFILES:
+            character = "nyx"
+        spoken = normalize_for_speech(str(req.get("text", "")))
+        if not spoken or not re.search(r"[A-Za-z0-9]", spoken):
+            return
+        interrupt = bool(req.get("interrupt", False))
+        item = {"character": character, "act": str(req.get("act", "")), "spoken": spoken}
+
+        proc_to_kill = None
+        with self.lock:
+            self.last_activity = time.monotonic()
+            if interrupt:
+                self.generation += 1
+                self.queue.clear()
+                self.play_queue.clear()
+                proc_to_kill = self.player_proc
+                self.player_proc = None
+            elif len(self.queue) >= 2:
+                self.queue.popleft()
+            item["gen"] = self.generation
+            self.queue.append(item)
+            self.cond.notify_all()
+        self._kill(proc_to_kill)
+
+    # ---- background prewarm (separate nice'd process, frozen while live speech synthesizes) ----
+    def warm(self, characters: list[str]) -> None:
+        chars = [c for c in characters if c in PROFILES] or ["nyx"]
+        with self.lock:
+            self.last_activity = time.monotonic()
+            for c in chars:
+                if c not in self.prewarm_pending:
+                    self.prewarm_pending.append(c)
+        self.tick_prewarm()
+
+    def tick_prewarm(self) -> None:
+        with self.lock:
+            if self.prewarm_proc is not None and self.prewarm_proc.poll() is None:
+                return
+            if not self.prewarm_pending or not self.running:
+                return
+            chars, self.prewarm_pending = self.prewarm_pending, []
+            py = VENV_PYTHON if Path(VENV_PYTHON).exists() else sys.executable
+            self.prewarm_proc = subprocess.Popen(
+                [py, __file__, "prewarm", *chars],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self.prewarm_paused = False
+            if self.synth_busy:
+                self._signal_prewarm(signal.SIGSTOP)
+
+    def _signal_prewarm(self, sig: int) -> None:
+        proc = self.prewarm_proc
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, sig)
+            self.prewarm_paused = sig == signal.SIGSTOP
+        except OSError:
+            pass
+
+    def _set_synth_busy(self, busy: bool) -> None:
+        with self.lock:
+            self.synth_busy = busy
+            if busy and not self.prewarm_paused:
+                self._signal_prewarm(signal.SIGSTOP)
+            elif not busy and self.prewarm_paused:
+                self._signal_prewarm(signal.SIGCONT)
+
+    def stop_prewarm(self) -> None:
+        with self.lock:
+            proc = self.prewarm_proc
+            self.prewarm_proc = None
+        if proc and proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGCONT)
+                os.killpg(proc.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    # ---- synthesis stage: renders chunk N+1 while chunk N (or the previous line) plays ----
+    def _synth_worker(self) -> None:
+        while self.running:
+            with self.lock:
+                while self.running and not self.queue:
+                    self.cond.wait(timeout=1.0)
+                if not self.running:
+                    break
+                item = self.queue.popleft()
+                if item["gen"] != self.generation:
+                    continue
+
+            ch, gen, spoken = item["character"], item["gen"], item["spoken"]
+            prosody = compute_prosody(ch, item["act"], spoken)
+            utt = Utterance(ch, gen)
+            hit = find_cached(ch, spoken, prosody)
+            if hit is not None:
+                try:
+                    os.utime(hit, None)
+                except OSError:
+                    pass
+                utt.wav = hit
+                self._push_play(utt)
+                continue
+
+            self._set_synth_busy(True)
+            try:
+                self.model_ready.wait()
+                if self.renderer is None or gen != self.generation:
+                    continue
+                self._push_play(utt)
+                chunks = split_chunks(spoken)
+                parts: list[bytes] = []
+                complete = True
+                for i, text in enumerate(chunks):
+                    if gen != self.generation:
+                        complete = False
+                        break
+                    try:
+                        pcm = self.renderer.render(ch, text, prosody)
+                    except Exception:
+                        complete = False
+                        break
+                    if i < len(chunks) - 1:
+                        pcm += silence(prosody[1] if SENTENCE_END_RE.search(text) else prosody[2])
+                    else:
+                        pcm += silence(0.025)
+                    parts.append(pcm)
+                    utt.chunks.put(pcm)
+                utt.chunks.put(None)
+            finally:
+                self._set_synth_busy(False)
+            if complete and parts:
+                try:
+                    write_wav(cache_path(ch, spoken, prosody), b"".join(parts))
+                    if len(list(CACHE_DIR.glob("*.wav"))) > MAX_CACHE_FILES:
+                        prune_cache()
+                except OSError:
+                    pass
+
+    def _push_play(self, utt: Utterance) -> None:
+        with self.lock:
+            if utt.gen != self.generation:
+                return
+            self.play_queue.append(utt)
+            self.cond.notify_all()
+
+    # ---- playback stage ----
+    def _spawn_player(self, utt: Utterance, stream: bool) -> subprocess.Popen | None:
+        with self.lock:
+            if not self.running or utt.gen != self.generation or not self.player_bin:
+                return None
+            cmd = [self.player_bin]
+            if self.is_pw:
+                cmd += ["--latency=25ms", f"--volume={PROFILES[utt.character]['volume']}"]
+                if stream:
+                    cmd += ["--raw", f"--rate={SAMPLE_RATE}", "--channels=1", "--format=s16", "-"]
+            cmd += [] if stream else [str(utt.wav)]
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if stream else subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self.player_proc = proc
+            return proc
+
+    def _play_stream(self, utt: Utterance) -> subprocess.Popen | None:
+        first = utt.chunks.get()
+        if first is None:
+            return None
+        if not self.is_pw:
+            # Non-PipeWire fallback: gather everything then play a temp file
+            pcm = first
+            while (nxt := utt.chunks.get()) is not None:
+                pcm += nxt
+            tmp = CACHE_DIR / f".play.{os.getpid()}.wav"
+            write_wav(tmp, pcm)
+            utt.wav = tmp
+            return self._spawn_player(utt, stream=False)
+        proc = self._spawn_player(utt, stream=True)
+        if proc is None or proc.stdin is None:
+            return proc
+        try:
+            proc.stdin.write(first)
+            while (nxt := utt.chunks.get()) is not None:
+                if utt.gen != self.generation:
+                    break
+                proc.stdin.write(nxt)
+            proc.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        return proc
+
+    def _play_worker(self) -> None:
+        while self.running:
+            with self.lock:
+                while self.running and not self.play_queue:
+                    self.cond.wait(timeout=1.0)
+                if not self.running:
+                    break
+                utt = self.play_queue.popleft()
+                if utt.gen != self.generation:
+                    continue
+            try:
+                proc = self._spawn_player(utt, stream=False) if utt.wav else self._play_stream(utt)
+            except OSError:
+                proc = None
+            if proc is None:
+                continue
+            proc.wait()
+            with self.lock:
+                if self.player_proc is proc:
+                    self.player_proc = None
+                self.last_activity = time.monotonic()
+                has_more = (bool(self.play_queue) or bool(self.queue)) and self.generation == utt.gen
+            if has_more:
+                # Brief conversational beat between two girls replying to each other
+                time.sleep(0.14)
+
+    def shutdown(self) -> None:
+        self.running = False
+        self.stop_audio()
+        self.stop_prewarm()
+        if self.renderer is not None:
+            self.renderer.fx.close()
+
+
+def run_prewarm(characters: list[str]) -> int:
+    """Low-priority one-shot: synthesize every uncached static line, then exit (cache persists)."""
+    try:
+        os.nice(19)
+    except OSError:
+        pass
+    parent = os.getppid()
+    todo = []
+    for ch in characters:
+        if ch not in PROFILES:
+            continue
+        for spoken in static_lines(ch):
+            prosody = compute_prosody(ch, "", spoken)
+            if find_cached(ch, spoken, prosody) is None:
+                todo.append((ch, spoken, prosody))
+    if not todo:
+        return 0  # nothing to do: never even load the model
+    renderer = Renderer(threads=4)
+    try:
+        for ch, spoken, prosody in todo:
+            if os.getppid() != parent:
+                break  # daemon went away
+            if find_cached(ch, spoken, prosody) is not None:
+                continue
+            try:
+                pcm = renderer.render(ch, spoken, prosody)
+            except Exception:
+                continue
+            if pcm:
+                write_wav(cache_path(ch, spoken, prosody), pcm + silence(0.025))
+    finally:
+        renderer.fx.close()
+    return 0
+
+
+def _serve_conn(daemon: VoiceDaemon, conn: socket.socket, stop) -> None:
+    """Persistent newline-delimited JSON connection (QML keeps one open; CLI sends one line)."""
+    with conn:
+        conn.settimeout(None)
+        buf = b""
+        while daemon.running:
+            try:
+                chunk = conn.recv(8192)
+            except OSError:
+                return
+            if not chunk:
+                return
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                try:
+                    msg = json.loads(line.decode("utf-8", errors="ignore").strip() or "{}")
+                except ValueError:
+                    continue
+                cmd = msg.get("cmd")
+                if cmd == "say":
+                    daemon.enqueue(msg)
+                elif cmd == "stop":
+                    daemon.stop_audio()
+                elif cmd == "warm":
+                    chars = msg.get("characters") or [msg.get("character") or "nyx"]
+                    daemon.warm([str(c) for c in chars])
+                elif cmd == "shutdown":
+                    stop()
+                    return
+            if len(buf) > 65536:
+                buf = b""
+
+
+def run_daemon() -> int:
+    if not MODEL_PATH.exists() or not VOICES_PATH.exists():
+        return 1
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        SOCK_PATH.unlink()
+    except OSError:
+        pass
+    PID_PATH.write_text(str(os.getpid()))
+
+    daemon = VoiceDaemon()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(SOCK_PATH))
+    os.chmod(SOCK_PATH, 0o600)
+    srv.listen(16)
+    srv.settimeout(2.0)
+
+    def _shutdown(*_args):
+        daemon.running = False
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    try:
+        while daemon.running:
+            daemon.tick_prewarm()
+            if time.monotonic() - daemon.last_activity > IDLE_TIMEOUT_SECS:
+                break
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_serve_conn, args=(daemon, conn, _shutdown), daemon=True).start()
+    finally:
+        daemon.shutdown()
+        srv.close()
+        for p in (SOCK_PATH, PID_PATH):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    return 0
+
+
+def _send(payload: dict, auto_start: bool = True) -> bool:
+    data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    for attempt in range(2):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(1.0)
+                s.connect(str(SOCK_PATH))
+                s.sendall(data)
+                return True
+        except OSError:
+            if attempt == 0 and auto_start:
+                RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+                py_exe = VENV_PYTHON if Path(VENV_PYTHON).exists() else sys.executable
+                subprocess.Popen(
+                    [py_exe, __file__, "daemon"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                # Socket binds before the model loads, so this is typically ~0.5s
+                for _ in range(200):
+                    if SOCK_PATH.exists():
+                        break
+                    time.sleep(0.02)
+            else:
+                return False
+    return False
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        return 1
+    cmd = argv[1]
+    if cmd == "daemon":
+        return run_daemon()
+    if cmd == "prewarm":
+        return run_prewarm(argv[2:])
+    if cmd == "stop":
+        _send({"cmd": "stop"}, auto_start=False)
+        return 0
+    if cmd == "shutdown":
+        _send({"cmd": "shutdown"}, auto_start=False)
+        return 0
+    if cmd == "warm":
+        _send({"cmd": "warm", "characters": argv[2:] or ["nyx"]}, auto_start=True)
+        return 0
+    if cmd == "say":
+        # nyxvoice say <character> <interrupt|queue> <act> <text...>
+        ch = argv[2] if len(argv) > 2 else "nyx"
+        mode = argv[3] if len(argv) > 3 else "queue"
+        act = argv[4] if len(argv) > 4 else ""
+        text = " ".join(argv[5:]) if len(argv) > 5 else ""
+        _send(
+            {
+                "cmd": "say",
+                "character": ch,
+                "interrupt": mode == "interrupt",
+                "act": act,
+                "text": text,
+            },
+            auto_start=True,
+        )
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

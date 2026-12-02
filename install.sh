@@ -25,6 +25,7 @@ COMPONENTS=(
   "cleaner  samashech.cleaner     --section right"
   "tasks    samashech.tasks       --section right"
   "study    samashech.study       --section right"
+  "pets     samashech.nyx         --section left --after omarchy.workspaces"
 )
 
 die() { echo "install.sh: $*" >&2; exit 1; }

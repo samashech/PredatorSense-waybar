@@ -1,0 +1,140 @@
+#!/usr/bin/python3
+"""Sync the 4-zone Acer RGB keyboard to active desktop pet screen positions.
+
+Backs off completely whenever samashech.audio-sync (kbsync) is active.
+Uses the exact 4-byte [mask, R, G, B] + 3ms pacing protocol on /dev/acer-gkbbl-static-0.
+"""
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+
+DEV_STATIC = "/dev/acer-gkbbl-static-0"
+AUDIO_SYNC_STATE = os.path.expanduser("~/.local/state/omarchy-audio-sync")
+AUDIO_SYNC_CFG = os.path.join(AUDIO_SYNC_STATE, "config.json")
+AUDIO_SYNC_LOCK = os.path.join(AUDIO_SYNC_STATE, "daemon.lock")
+KBSYNC_BIN = os.path.expanduser("~/.config/omarchy/plugins/samashech.audio-sync/kbsync")
+
+CHAR_RGB = {
+    "nyx": (94, 214, 76),       # neon green
+    "casse": (232, 152, 120),   # warm peach
+    "vesper": (200, 75, 255),   # violet (#c84bff)
+    "momo": (255, 92, 168),     # hot pink (#ff5ca8)
+    "sera": (56, 232, 255),     # electric cyan (#38e8ff)
+    "roxy": (255, 46, 166),     # neon magenta (#ff2ea6)
+    "lilith": (255, 59, 92),    # crimson (#ff3b5c)
+}
+DIM_RGB = (10, 14, 12)
+
+
+def audio_sync_active():
+    try:
+        with open(AUDIO_SYNC_CFG, "r") as f:
+            if json.load(f).get("enabled"):
+                return True
+    except Exception:
+        pass
+    if os.path.exists(AUDIO_SYNC_LOCK):
+        try:
+            fd = os.open(AUDIO_SYNC_LOCK, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                return True
+            finally:
+                os.close(fd)
+        except Exception:
+            pass
+    return False
+
+
+def write_zones(zones):
+    if not os.path.exists(DEV_STATIC):
+        return
+    by_color = {}
+    for i, rgb in enumerate(zones):
+        by_color[rgb] = by_color.get(rgb, 0) | (1 << i)
+    try:
+        fd = os.open(DEV_STATIC, os.O_WRONLY)
+        try:
+            for (r, g, b), mask in by_color.items():
+                os.write(fd, bytes([mask, r & 255, g & 255, b & 255]))
+                time.sleep(0.003)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def parse_entries(args):
+    """Parse either `char:zone` tokens or legacy `<nz> <cz>` ints."""
+    entries = []
+    if len(args) == 2 and ":" not in args[0] and ":" not in args[1]:
+        try:
+            nz, cz = int(args[0]), int(args[1])
+            if 0 <= nz <= 3:
+                entries.append(("nyx", nz))
+            if 0 <= cz <= 3:
+                entries.append(("casse", cz))
+            return entries
+        except ValueError:
+            pass
+    for tok in args:
+        if ":" not in tok:
+            continue
+        name, zstr = tok.split(":", 1)
+        if name not in CHAR_RGB:
+            continue
+        try:
+            z = int(zstr)
+        except ValueError:
+            continue
+        if 0 <= z <= 3:
+            entries.append((name, z))
+    return entries
+
+
+def compute_zones(entries):
+    buckets = [[] for _ in range(4)]
+    for name, z in entries:
+        buckets[z].append(CHAR_RGB[name])
+    zones = []
+    for b in buckets:
+        if not b:
+            zones.append(DIM_RGB)
+        elif len(b) == 1:
+            zones.append(b[0])
+        else:
+            r = sum(c[0] for c in b) // len(b)
+            g = sum(c[1] for c in b) // len(b)
+            bl = sum(c[2] for c in b) // len(b)
+            zones.append((r, g, bl))
+    return zones
+
+
+def main():
+    if len(sys.argv) < 2 or audio_sync_active():
+        return
+    cmd = sys.argv[1]
+    if cmd == "off":
+        if os.path.exists(KBSYNC_BIN):
+            subprocess.run(["/usr/bin/python3", "-I", KBSYNC_BIN, "restore"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return
+    if cmd == "zone" and len(sys.argv) >= 3:
+        write_zones(compute_zones(parse_entries(sys.argv[2:])))
+    elif cmd == "splat" and len(sys.argv) >= 3:
+        who = sys.argv[2]
+        entries = parse_entries(sys.argv[3:])
+        base = CHAR_RGB.get(who, CHAR_RGB["nyx"])
+        flash = tuple(min(255, int(c * 1.2 + 30)) for c in base)
+        write_zones([flash] * 4)
+        time.sleep(0.22)
+        write_zones(compute_zones(entries))
+
+
+if __name__ == "__main__":
+    main()

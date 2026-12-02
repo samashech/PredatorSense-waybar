@@ -69,6 +69,13 @@ cd PredatorSense-waybar
 
 *How it's made:* drawn entirely in QML (Canvas plus animations), reading MPRIS, UPower, the CPU temperature sensor and Wayland idle state.
 
+### Desktop Pets (Nyx)
+- A bar character with a character picker (Nyx / Casse) whose face reacts to music, CPU heat, idle and battery
+- Turn on roaming and she walks, sits and jumps across your window tops; drag and toss her around
+- Optional voice lines (`nyxvoice`) and keyboard RGB that follows her mood (`nyxrgb`)
+
+*How it's made:* a rigged paper-doll body and face drawn in QML Canvas, with a full-screen top-layer window that reads Hyprland window positions as platforms.
+
 ### Study Buddy
 - Manual start/stop study sessions from the bar (right-click to toggle, middle-click to pause) with a minimal, readable stats card and 7-day focus strip
 - Auto-detects subjects and merges specific topics across YouTube, PDFs, local/web notes, articles, and AI chats (ChatGPT, Claude, Gemini)
